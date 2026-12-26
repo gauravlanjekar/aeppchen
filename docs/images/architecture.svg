@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 560" role="img" aria-label="Architecture: colleagues open apps through CloudFront, which checks every request and reads files from S3. Claude and admins use a Lambda function, which keeps its records in DynamoDB. Sign-in uses the company login." font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif">
+  <style>
+    @media (prefers-reduced-motion: no-preference) {
+      .flow { animation: flow 1.4s linear infinite; }
+      @keyframes flow { to { stroke-dashoffset: -28; } }
+    }
+  </style>
+  <rect width="960" height="560" rx="20" fill="#1b1a36"/>
+  <rect x="236" y="28" width="696" height="504" rx="18" fill="#232145" stroke="#5a5790" stroke-width="1.5" stroke-dasharray="6 6"/>
+  <text x="258" y="58" font-size="14" font-weight="600" fill="#e9e8f7">Your AWS account: no servers to run or patch</text>
+  <text x="258" y="92" font-size="12.5" font-weight="600" fill="#4fd6ac">OPENING APPS</text>
+  <text x="258" y="292" font-size="12.5" font-weight="600" fill="#ffb84d">BUILDING AND ADMIN</text>
+  <path d="M196 145H270" fill="none" stroke="#4fd6ac" stroke-opacity=".35" stroke-width="2"/>
+  <path class="flow" d="M196 145H270" fill="none" stroke="#4fd6ac" stroke-width="7" stroke-linecap="round" stroke-dasharray="0 28"/>
+  <path d="M470 145H680" fill="none" stroke="#4fd6ac" stroke-opacity=".35" stroke-width="2"/>
+  <path class="flow" d="M470 145H680" fill="none" stroke="#4fd6ac" stroke-width="7" stroke-linecap="round" stroke-dasharray="0 28"/>
+  <text x="575" y="134" text-anchor="middle" font-size="12.5" fill="#4fd6ac">only if allowed</text>
+  <path d="M196 345H270" fill="none" stroke="#ffb84d" stroke-opacity=".35" stroke-width="2"/>
+  <path class="flow" d="M196 345H270" fill="none" stroke="#ffb84d" stroke-width="7" stroke-linecap="round" stroke-dasharray="0 28"/>
+  <path d="M196 425C232 425 236 385 270 385" fill="none" stroke="#ffb84d" stroke-opacity=".35" stroke-width="2"/>
+  <path class="flow" d="M196 425C232 425 236 385 270 385" fill="none" stroke="#ffb84d" stroke-width="7" stroke-linecap="round" stroke-dasharray="0 28"/>
+  <path d="M196 505C246 505 236 420 270 420" fill="none" stroke="#7db4ff" stroke-opacity=".35" stroke-width="2"/>
+  <path class="flow" d="M196 505C246 505 236 420 270 420" fill="none" stroke="#7db4ff" stroke-width="7" stroke-linecap="round" stroke-dasharray="0 28"/>
+  <path d="M470 385H680" fill="none" stroke="#ffb84d" stroke-opacity=".35" stroke-width="2"/>
+  <path class="flow" d="M470 385H680" fill="none" stroke="#ffb84d" stroke-width="7" stroke-linecap="round" stroke-dasharray="0 28"/>
+  <text x="575" y="374" text-anchor="middle" font-size="12.5" fill="#ffb84d">names, access, history</text>
+  <path d="M470 345C560 345 560 235 700 192" fill="none" stroke="#ffb84d" stroke-opacity=".35" stroke-width="2"/>
+  <path class="flow" d="M470 345C560 345 560 235 700 192" fill="none" stroke="#ffb84d" stroke-width="7" stroke-linecap="round" stroke-dasharray="0 28"/>
+  <text x="632" y="262" text-anchor="start" font-size="12.5" fill="#ffb84d">new versions</text>
+  <path d="M430 310V192" fill="none" stroke="#ffb84d" stroke-opacity=".35" stroke-width="2"/>
+  <path class="flow" d="M430 310V192" fill="none" stroke="#ffb84d" stroke-width="7" stroke-linecap="round" stroke-dasharray="0 28"/>
+  <text x="444" y="246" text-anchor="start" font-size="12.5" fill="#ffb84d">live versions, sessions</text>
+  <rect x="28" y="110" width="168" height="70" rx="12" fill="#1f5a4d" stroke="#4fd6ac" stroke-width="1.5"/>
+  <text x="112.0" y="141.5" text-anchor="middle" font-size="16" font-weight="600" fill="#fff">Colleagues</text>
+  <text x="112.0" y="160.5" text-anchor="middle" font-size="13" fill="#c9c7e6">in their browser</text>
+  <rect x="28" y="310" width="168" height="70" rx="12" fill="#5b4320" stroke="#ffb84d" stroke-width="1.5"/>
+  <text x="112.0" y="341.5" text-anchor="middle" font-size="16" font-weight="600" fill="#fff">Claude</text>
+  <text x="112.0" y="360.5" text-anchor="middle" font-size="13" fill="#c9c7e6">or another MCP client</text>
+  <rect x="28" y="395" width="168" height="60" rx="12" fill="#5b4320" stroke="#ffb84d" stroke-width="1.5"/>
+  <text x="112.0" y="421.5" text-anchor="middle" font-size="16" font-weight="600" fill="#fff">Admins</text>
+  <text x="112.0" y="440.5" text-anchor="middle" font-size="13" fill="#c9c7e6">on the admin page</text>
+  <rect x="28" y="475" width="168" height="60" rx="12" fill="#28406b" stroke="#7db4ff" stroke-width="1.5"/>
+  <text x="112.0" y="501.5" text-anchor="middle" font-size="16" font-weight="600" fill="#fff">Company login</text>
+  <text x="112.0" y="520.5" text-anchor="middle" font-size="13" fill="#c9c7e6">Microsoft Entra ID</text>
+  <rect x="270" y="104" width="200" height="88" rx="12" fill="#2f2d5c" stroke="#8d8ad0" stroke-width="1.5"/>
+  <text x="370.0" y="136" text-anchor="middle" font-size="16" font-weight="600" fill="#fff">CloudFront</text>
+  <text x="370.0" y="155" text-anchor="middle" font-size="13" fill="#c9c7e6">with a small function that</text>
+  <text x="370.0" y="172" text-anchor="middle" font-size="13" fill="#c9c7e6">checks every request</text>
+  <rect x="680" y="104" width="224" height="88" rx="12" fill="#2f2d5c" stroke="#8d8ad0" stroke-width="1.5"/>
+  <text x="792.0" y="136" text-anchor="middle" font-size="16" font-weight="600" fill="#fff">S3</text>
+  <text x="792.0" y="155" text-anchor="middle" font-size="13" fill="#c9c7e6">the files of every app,</text>
+  <text x="792.0" y="172" text-anchor="middle" font-size="13" fill="#c9c7e6">version by version</text>
+  <rect x="270" y="310" width="200" height="132" rx="12" fill="#2f2d5c" stroke="#8d8ad0" stroke-width="1.5"/>
+  <text x="370.0" y="355.5" text-anchor="middle" font-size="16" font-weight="600" fill="#fff">Lambda</text>
+  <text x="370.0" y="374.5" text-anchor="middle" font-size="13" fill="#c9c7e6">tools for Claude,</text>
+  <text x="370.0" y="391.5" text-anchor="middle" font-size="13" fill="#c9c7e6">sign-in, admin page,</text>
+  <text x="370.0" y="408.5" text-anchor="middle" font-size="13" fill="#c9c7e6">clean-up every 5 minutes</text>
+  <rect x="680" y="341" width="224" height="88" rx="12" fill="#2f2d5c" stroke="#8d8ad0" stroke-width="1.5"/>
+  <text x="792.0" y="373" text-anchor="middle" font-size="16" font-weight="600" fill="#fff">DynamoDB</text>
+  <text x="792.0" y="392" text-anchor="middle" font-size="13" fill="#c9c7e6">who owns each app,</text>
+  <text x="792.0" y="409" text-anchor="middle" font-size="13" fill="#c9c7e6">and what happened to it</text>
+  <text x="258" y="492" font-size="13" fill="#c9c7e6">Also: KMS and Parameter Store for secrets, EventBridge for the clean-up,</text>
+  <text x="258" y="511" font-size="13" fill="#c9c7e6">CloudWatch and SNS for alerts by email.</text>
+</svg>
