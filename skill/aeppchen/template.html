@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Regional sales</title>
+  <link rel="stylesheet" href="/_aeppchen/lib/bootstrap/5.3.9/bootstrap.min.css">
+  <link rel="stylesheet" href="/_aeppchen/lib/aeppchen/2.0.0/aeppchen.css">
+  <script src="/_aeppchen/lib/aeppchen/2.0.0/aeppchen.js"></script>
+</head>
+<body>
+<main class="container-xl py-4">
+  <header class="d-flex flex-wrap justify-content-between align-items-end gap-3 mb-4">
+    <div>
+      <h1 class="h2 mb-0">Regional sales</h1>
+      <p class="text-body-secondary mb-0">January to June 2026 · Example data</p>
+    </div>
+    <div>
+      <select id="region" class="form-select" aria-label="Region"><option value="">All regions</option></select>
+    </div>
+  </header>
+
+  <section class="row g-3 mb-3" id="tiles"></section>
+
+  <section class="row g-3">
+    <div class="col-lg-6">
+      <article class="card h-100">
+        <div class="card-body">
+          <h2 class="h6 mb-0">Sales by month</h2>
+          <p class="small text-body-secondary">Euros</p>
+          <div id="by-month"></div>
+        </div>
+      </article>
+    </div>
+    <div class="col-lg-6">
+      <article class="card h-100">
+        <div class="card-body">
+          <h2 class="h6 mb-0">Total by region</h2>
+          <p class="small text-body-secondary">Euros</p>
+          <div id="by-region"></div>
+        </div>
+      </article>
+    </div>
+  </section>
+</main>
+
+<script src="/_aeppchen/lib/chart.js/4.6.2/chart.umd.min.js"></script>
+<script>
+  // Data. For anything over a few KB, move it to data/sales.json and load it with fetch("data/sales.json").
+  const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun"];
+  const sales = {
+    North: [42000, 45500, 47100, 46200, 51800, 55400],
+    South: [38500, 36900, 40200, 43800, 44100, 47600],
+    West: [21000, 23400, 22800, 26100, 27900, 29300],
+  };
+
+  const euro = (n) => aeppchen.money(n, "EUR");
+  const sum = (list) => list.reduce((a, b) => a + b, 0);
+  const select = document.getElementById("region");
+  for (const name of Object.keys(sales)) select.add(new Option(name));
+
+  function tile(label, value, note, tone) {
+    const column = document.createElement("div");
+    column.className = "col-sm";
+    column.innerHTML = '<div class="card h-100"><div class="card-body ae-tile"></div></div>'; // fixed text only
+    for (const [tag, text, className] of [["span", label], ["strong", value], ["small", note, tone]]) {
+      const child = document.createElement(tag);
+      child.textContent = text; // never innerHTML for anything that comes from data
+      if (className) child.className = className;
+      column.querySelector(".ae-tile").append(child);
+    }
+    return column;
+  }
+
+  function render() {
+    const names = Object.keys(sales).filter((name) => !select.value || name === select.value);
+    const monthly = months.map((_, i) => sum(names.map((name) => sales[name][i])));
+    const change = (monthly.at(-1) / monthly.at(-2) - 1) * 100;
+    const best = monthly.indexOf(Math.max(...monthly));
+
+    document.getElementById("tiles").replaceChildren(
+      tile("Total", euro(sum(monthly)), `${months.length} months`),
+      tile("Latest month", euro(monthly.at(-1)), `${change < 0 ? "▼" : "▲"} ${Math.abs(change).toFixed(1)}% on ${months.at(-2)}`, change < 0 ? "text-danger-emphasis" : "text-success-emphasis"),
+      tile("Best month", months[best], euro(monthly[best])),
+    );
+
+    // Keep every region in the line chart, so a region's colour never changes with the filter.
+    aeppchen.chart("by-month", {
+      type: "line", labels: months, format: euro,
+      series: Object.keys(sales).map((name) => ({ name, values: names.includes(name) ? sales[name] : months.map(() => null) })),
+    });
+    aeppchen.chart("by-region", {
+      type: "bar", horizontal: true, labels: names, format: euro,
+      series: [{ name: "Sales", values: names.map((name) => sum(sales[name])) }],
+    });
+  }
+
+  select.addEventListener("change", render);
+  render();
+</script>
+</body>
+</html>

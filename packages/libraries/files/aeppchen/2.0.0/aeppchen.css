@@ -1,0 +1,26 @@
+/* Aeppchen theme. Load after bootstrap.min.css. Only what Bootstrap does not have. Prefix: ae- */
+:root { color-scheme: light; }
+[data-bs-theme="dark"] { color-scheme: dark; }
+body { background: var(--bs-tertiary-bg); }
+[data-bs-theme="dark"] body { background: #16191c; }
+[data-bs-theme="dark"] .btn-outline-secondary { --bs-btn-color: #adb5bd; } /* Bootstrap's grey is too dark to read here */
+
+/* One big number. Put it on a card-body: span (label), strong (number), small (note). */
+.ae-tile > * { display: block; }
+.ae-tile span, .ae-tile small { color: var(--bs-secondary-color); }
+.ae-tile strong { font-size: 1.75rem; line-height: 1.3; font-weight: 600; }
+
+/* Made by aeppchen.chart */
+.ae-chart { position: relative; height: 18rem; }
+.ae-data { margin-top: 0.75rem; font-size: 0.875rem; }
+.ae-data summary { color: var(--bs-secondary-color); }
+.ae-data > div { max-height: 24rem; }
+
+.ae-num { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+
+/* A button in a column header that sorts the table. Set aria-sort on the th. */
+.ae-sort { all: unset; cursor: pointer; }
+.ae-sort:hover { text-decoration: underline; }
+.ae-sort:focus-visible { outline: 2px solid; outline-offset: 2px; }
+th[aria-sort="ascending"] .ae-sort::after { content: " ▲"; }
+th[aria-sort="descending"] .ae-sort::after { content: " ▼"; }

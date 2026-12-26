@@ -1,0 +1,22 @@
+{
+  "name": "aeppchen",
+  "version": "0.1.0",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "packages/*"
+  ],
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "build": "npm run build -w @aeppchen/control-plane",
+    "typecheck": "tsc -p packages/control-plane",
+    "test": "npm run typecheck && npm run build && node --test packages/*/test/*.test.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "typescript": "^7.1.2"
+  }
+}

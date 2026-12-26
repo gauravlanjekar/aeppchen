@@ -1,0 +1,31 @@
+{
+  "name": "@aeppchen/control-plane",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "esbuild src/lambda.ts --bundle --platform=node --target=node22 --format=cjs --minify --loader:.md=text --loader:.html=text --log-level=warning --outfile=dist/index.cjs"
+  },
+  "dependencies": {
+    "@aws-sdk/client-cloudfront-keyvaluestore": "^3.1197.0",
+    "@aws-sdk/client-dynamodb": "^3.1197.0",
+    "@aws-sdk/client-kms": "^3.1197.0",
+    "@aws-sdk/client-s3": "^3.1197.0",
+    "@aws-sdk/client-ssm": "^3.1197.0",
+    "@aws-sdk/lib-dynamodb": "^3.1197.0",
+    "@aws-sdk/s3-request-presigner": "^3.1197.0",
+    "@aws-sdk/signature-v4a": "^3.1138.0",
+    "@hono/aws-lambda": "^1.0.3",
+    "@modelcontextprotocol/server": "^2.6.0",
+    "hono": "^5.0.5",
+    "jose": "^6.3.1",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@hono/node-server": "^2.2.0",
+    "@modelcontextprotocol/client": "^2.6.0",
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "dynalite": "^4.0.0",
+    "esbuild": "^0.28.2"
+  }
+}

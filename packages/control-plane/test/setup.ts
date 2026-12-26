@@ -1,0 +1,108 @@
+import crypto from "node:crypto";
+import { once } from "node:events";
+import { readFileSync } from "node:fs";
+import { createServer, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
+import vm from "node:vm";
+import { CreateTableCommand, DynamoDBClient } from "@aws-sdk/client-dynamodb";
+import { DynamoDBDocumentClient } from "@aws-sdk/lib-dynamodb";
+import { getRequestListener } from "@hono/node-server";
+// @ts-expect-error no types
+import dynalite from "dynalite";
+import { Apps, type Edge, type Files, type Limits } from "../src/apps.ts";
+import { Grants, type Vault } from "../src/grants.ts";
+import { createHttp } from "../src/http.ts";
+import { oidcClient } from "../src/oidc.ts";
+import { startIdp } from "./fake-idp.js";
+
+export const SECRET = "oauth-secret";
+export const VIEWER_SECRET = "viewer-secret";
+const skillFile = (name: string) => readFileSync(new URL(`../../../skill/aeppchen/${name}`, import.meta.url), "utf8");
+export const guide = { skill: skillFile("SKILL.md"), template: skillFile("template.html") };
+export const viewUrl = (app: string) => `https://${app}.apps.test`;
+
+const listen = async (server: Server) => {
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  return `http://localhost:${(server.address() as AddressInfo).port}`;
+};
+
+/** Everything runs for real except S3, CloudFront and the company's login provider. */
+export async function start(limits: Partial<Limits> = {}) {
+  const dynamo: Server = dynalite({ createTableMs: 0 });
+  const client = new DynamoDBClient({
+    endpoint: await listen(dynamo), region: "eu-central-1", credentials: { accessKeyId: "x", secretAccessKey: "y" },
+  });
+  await client.send(new CreateTableCommand({
+    TableName: "aeppchen", BillingMode: "PAY_PER_REQUEST",
+    AttributeDefinitions: ["pk", "sk", "ownerSub"].map((AttributeName) => ({ AttributeName, AttributeType: "S" as const })),
+    KeySchema: [{ AttributeName: "pk", KeyType: "HASH" }, { AttributeName: "sk", KeyType: "RANGE" }],
+    GlobalSecondaryIndexes: [{
+      IndexName: "byOwner", Projection: { ProjectionType: "ALL" },
+      KeySchema: [{ AttributeName: "ownerSub", KeyType: "HASH" }, { AttributeName: "pk", KeyType: "RANGE" }],
+    }],
+  }));
+  const db = DynamoDBDocumentClient.from(client, { marshallOptions: { removeUndefinedValues: true } });
+
+  const objects = new Map<string, Uint8Array>();
+  const kv = new Map<string, string>([["session_secret", VIEWER_SECRET]]);
+  const files: Files = {
+    async put(key, body) { objects.set(key, body); },
+    async get(key) { return objects.get(key)!; },
+    async link(key, fileName) { return `https://files.test/${key}?as=${fileName}`; },
+    async erase(prefix) { for (const k of objects.keys()) if (k.startsWith(prefix)) objects.delete(k); },
+    async list(prefix) { return [...objects].filter(([k]) => k.startsWith(prefix)).map(([key, b]) => ({ key, bytes: b.length })); },
+  };
+  const edge: Edge = {
+    async update(app, read) { kv.set(`app:${app}`, await read()); },
+    async all() { return new Map([...kv].filter(([k]) => k.startsWith("app:")).map(([k, v]) => [k.slice(4), v])); },
+  };
+  const apps = new Apps({ db, table: "aeppchen", files, edge, limits: { appsPerPerson: 1000, changesPerHour: 1000, ...limits } });
+
+  const idp = await startIdp({ clientId: "client", clientSecret: "idp-secret" });
+  const oidc = oidcClient({ issuer: idp.issuer, clientId: "client", getClientSecret: async () => "idp-secret" });
+  // Not encryption, but it refuses a wrong context like the real one.
+  const vault: Vault = {
+    async lock(text, context) { return `locked:${JSON.stringify(context)}:${text}`; },
+    async unlock(locked, context) {
+      const prefix = `locked:${JSON.stringify(context)}:`;
+      if (!locked.startsWith(prefix)) throw new Error("wrong context");
+      return locked.slice(prefix.length);
+    },
+  };
+  const http = createHttp({
+    apps, grants: new Grants({ db, table: "aeppchen", vault, renew: oidc.renew }), adminIds: ["oid-ada"], oidc, viewUrl, guide,
+    signingSecret: async () => SECRET, viewerSecret: async () => VIEWER_SECRET,
+  });
+  const api = createServer(getRequestListener(http.fetch));
+  const base = await listen(api);
+  kv.set("login_url", `${base}/login`);
+
+  // Runs the edge function with a Map in place of the KeyValueStore.
+  const source = readFileSync(new URL("../../edge/viewer.js", import.meta.url), "utf8").replace(/^import .*$/gm, "");
+  const cf = { kvs: () => ({ async get(key: string) { if (!kv.has(key)) throw new Error("KeyNotFound"); return kv.get(key); } }) };
+  const handler = vm.runInNewContext(`${source}\nhandler`, { cf, crypto, Date });
+
+  /** Requests an app's address the way CloudFront would. */
+  const view = async (app: string, uri = "/", cookie = "", query: Record<string, string> = {}, headers: Record<string, string> = {}) => {
+    const out = await handler({
+      request: {
+        method: "GET", uri, headers: { host: { value: `${app}.apps.test` }, ...Object.fromEntries(Object.entries(headers).map(([k, value]) => [k, { value }])) },
+        querystring: Object.fromEntries(Object.entries(query).map(([k, value]) => [k, { value }])),
+        cookies: cookie ? { "__Host-aeppchen": { value: cookie } } : {},
+      },
+    });
+    if (out.statusCode) {
+      return { status: out.statusCode as number, location: out.headers.location?.value as string | undefined, cookie: out.cookies?.["__Host-aeppchen"]?.value as string | undefined };
+    }
+    const body = objects.get(out.uri.slice(1));
+    return { status: body ? 200 : 403, body: body && Buffer.from(body).toString() };
+  };
+
+  const stop = () => {
+    idp.stop();
+    for (const s of [api, dynamo]) { s.close(); s.closeAllConnections?.(); }
+    client.destroy();
+  };
+  return { base, db, apps, kv, objects, edge, files, idp, view, stop };
+}

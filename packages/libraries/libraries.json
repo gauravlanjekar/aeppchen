@@ -1,0 +1,49 @@
+[
+  {
+    "name": "bootstrap",
+    "version": "5.3.9",
+    "license": "MIT",
+    "use": "Base styles: layout, forms, tables, buttons and cards. Add the script only for parts that need it, such as modals, dropdowns and tabs.",
+    "source": "npm:bootstrap@5.3.9/dist",
+    "files": [
+      {
+        "path": "bootstrap/5.3.9/bootstrap.min.css",
+        "sha256": "9caac977a0af0c2229abd397eee3345899c4020da2a1a0b711c1cc543fe3719d"
+      },
+      {
+        "path": "bootstrap/5.3.9/bootstrap.bundle.min.js",
+        "sha256": "4ad2ad30a7df1fa0a615c4cfeb1aeffbe92019a8dff0262c99464acbd56dca5c"
+      }
+    ]
+  },
+  {
+    "name": "chart.js",
+    "version": "4.6.2",
+    "license": "MIT",
+    "use": "Charts. Use it through aeppchen.chart, or directly as Chart for other chart types.",
+    "source": "npm:chart.js@4.6.2/dist/chart.umd.min.js",
+    "files": [
+      {
+        "path": "chart.js/4.6.2/chart.umd.min.js",
+        "sha256": "3f288f4f26882c26b58931fb586a9b4f30370b5de38d69dc005b0bd05b08e113"
+      }
+    ]
+  },
+  {
+    "name": "aeppchen",
+    "version": "2.0.0",
+    "license": "Part of Aeppchen",
+    "use": "Light and dark mode, big-number tiles, sortable column headers, and aeppchen.chart, which gives every chart the same accessible style. Load the stylesheet after Bootstrap.",
+    "source": "Aeppchen",
+    "files": [
+      {
+        "path": "aeppchen/2.0.0/aeppchen.css",
+        "sha256": "45443cd0bb2cac25b5ce1677616c12914287f45a59204128e7c72b5c5d33dc7b"
+      },
+      {
+        "path": "aeppchen/2.0.0/aeppchen.js",
+        "sha256": "918b528c550b0c44c048ed6224cdb154860608f4beba71f7ec0a450a96bb44bc"
+      }
+    ]
+  }
+]
