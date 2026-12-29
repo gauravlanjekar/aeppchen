@@ -125,6 +125,33 @@ resource "aws_iam_role_policy" "control_plane" {
         Resource = [aws_dynamodb_table.main.arn, "${aws_dynamodb_table.main.arn}/index/byOwner"]
       },
       { Effect = "Allow", Action = ["dynamodb:Scan"], Resource = "${aws_dynamodb_table.main.arn}/index/byOwner" },
+      # Shared data: enough to erase it, not to read it. The conditions keep the replies to the keys and counters.
+      {
+        Effect   = "Allow"
+        Action   = ["dynamodb:UpdateItem"]
+        Resource = aws_dynamodb_table.data.arn
+        Condition = {
+          "ForAllValues:StringEquals" = { "dynamodb:Attributes" = ["pk", "sk", "closed", "records", "bytes", "change"] }
+          StringEqualsIfExists        = { "dynamodb:ReturnValues" = ["NONE", "UPDATED_NEW"] }
+          Null                        = { "dynamodb:Attributes" = "false" }
+        }
+      },
+      {
+        Effect    = "Allow"
+        Action    = ["dynamodb:DeleteItem"]
+        Resource  = aws_dynamodb_table.data.arn
+        Condition = { StringEqualsIfExists = { "dynamodb:ReturnValues" = "NONE" } }
+      },
+      {
+        Effect   = "Allow"
+        Action   = ["dynamodb:Query"]
+        Resource = aws_dynamodb_table.data.arn
+        Condition = {
+          "ForAllValues:StringEquals" = { "dynamodb:Attributes" = ["pk", "sk"] }
+          StringEquals                = { "dynamodb:Select" = "SPECIFIC_ATTRIBUTES" }
+          Null                        = { "dynamodb:Attributes" = "false" }
+        }
+      },
       {
         Effect   = "Allow"
         Action   = ["cloudfront-keyvaluestore:DescribeKeyValueStore", "cloudfront-keyvaluestore:GetKey", "cloudfront-keyvaluestore:ListKeys", "cloudfront-keyvaluestore:PutKey"]
@@ -166,6 +193,7 @@ resource "aws_lambda_function" "control_plane" {
   environment {
     variables = {
       TABLE               = aws_dynamodb_table.main.name
+      DATA_TABLE          = aws_dynamodb_table.data.name
       BUCKET              = aws_s3_bucket.apps.id
       KVS_ARN             = aws_cloudfront_key_value_store.apps.arn
       APPS_DOMAIN         = var.apps_domain
@@ -178,7 +206,8 @@ resource "aws_lambda_function" "control_plane" {
       KMS_KEY             = aws_kms_key.main.arn
     }
   }
-  depends_on = [aws_cloudwatch_log_group.control_plane]
+  # New code can need new permissions, so those come first.
+  depends_on = [aws_cloudwatch_log_group.control_plane, aws_iam_role_policy.control_plane]
 }
 
 # Public address, because Claude's connectors call from Anthropic's servers. The code requires OAuth or company login.

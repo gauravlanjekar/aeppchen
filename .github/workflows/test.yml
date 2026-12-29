@@ -31,6 +31,6 @@ jobs:
         with: { terraform_version: 1.17.3 }
       - run: terraform -chdir=infra/terraform fmt -check
       - run: terraform -chdir=infra/terraform init -backend=false -lockfile=readonly
-      # The control plane is built by the other job. Terraform only needs the file to exist.
-      - run: mkdir -p packages/control-plane/dist && touch packages/control-plane/dist/index.cjs
+      # Both Lambdas are built by the other job. Terraform only needs the files to exist.
+      - run: mkdir -p packages/control-plane/dist/data && touch packages/control-plane/dist/index.cjs packages/control-plane/dist/data/index.cjs
       - run: terraform -chdir=infra/terraform validate

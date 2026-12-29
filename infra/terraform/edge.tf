@@ -55,6 +55,8 @@ resource "aws_cloudfront_function" "viewer" {
   code                         = file("${path.module}/../../packages/edge/viewer.js")
   key_value_store_associations = [aws_cloudfront_key_value_store.apps.arn]
   publish                      = true
+  # Only after the control plane: until then it issues the old sessions, which the new check refuses.
+  depends_on = [aws_lambda_function.control_plane]
 }
 
 # ---- Distribution ----
@@ -153,6 +155,18 @@ resource "aws_cloudfront_distribution" "apps" {
     origin_access_control_id = aws_cloudfront_origin_access_control.apps.id
   }
 
+  origin {
+    origin_id                = "data"
+    domain_name              = trimsuffix(trimprefix(aws_lambda_function_url.data.function_url, "https://"), "/")
+    origin_access_control_id = aws_cloudfront_origin_access_control.data.id
+    custom_origin_config {
+      http_port              = 80
+      https_port             = 443
+      origin_protocol_policy = "https-only"
+      origin_ssl_protocols   = ["TLSv1.2"]
+    }
+  }
+
   default_cache_behavior {
     target_origin_id           = "apps"
     viewer_protocol_policy     = "redirect-to-https"
@@ -179,6 +193,31 @@ resource "aws_cloudfront_distribution" "apps" {
     function_association {
       event_type   = "viewer-request"
       function_arn = aws_cloudfront_function.viewer.arn
+    }
+  }
+
+  # Shared data, answered by the Lambda in data.tf. The smallest set of methods with PUT and DELETE is all seven.
+  ordered_cache_behavior {
+    path_pattern               = "/_aeppchen/data/*"
+    target_origin_id           = "data"
+    viewer_protocol_policy     = "https-only"
+    allowed_methods            = ["GET", "HEAD", "OPTIONS", "PUT", "POST", "PATCH", "DELETE"]
+    cached_methods             = ["GET", "HEAD"]
+    cache_policy_id            = aws_cloudfront_cache_policy.data.id
+    origin_request_policy_id   = data.aws_cloudfront_origin_request_policy.all_but_host.id
+    response_headers_policy_id = aws_cloudfront_response_headers_policy.apps.id
+    function_association {
+      event_type   = "viewer-request"
+      function_arn = aws_cloudfront_function.viewer.arn
+    }
+  }
+
+  # For the whole distribution, app files too. Otherwise CloudFront repeats an error for 10 seconds. Without an error page, the reply itself stays as it is.
+  dynamic "custom_error_response" {
+    for_each = toset([400, 403, 404, 405, 500, 502, 503, 504])
+    content {
+      error_code            = custom_error_response.value
+      error_caching_min_ttl = 0
     }
   }
 
