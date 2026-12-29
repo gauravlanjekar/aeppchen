@@ -72,7 +72,9 @@ the details and the reasons.
 
 ## What it does not do yet
 
-- **Shared data.** Apps have no backend or database. What visitors enter stays in their own browser. This is planned next.
+- **Shared data, ready to use.** The service that stores it is built, but not tried on AWS yet. Claude does not know how to
+  use it and there is no starter app. So in apps you build with Claude today, what visitors enter stays in their own browser.
+  Apps have no server code of their own.
 - **Other platforms.** Aeppchen itself runs on AWS, while exported apps run anywhere. The login is tested with Microsoft Entra
   ID. It uses the open standard OpenID Connect, so others may work.
 - **React.** Claude rewrites simple React components as plain HTML.

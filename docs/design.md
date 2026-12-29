@@ -1,6 +1,6 @@
 # Aeppchen design
 
-Status: v0 is built and released as 0.1.0. Section 9 lists what is still open. Statements marked **[verify]** are assumptions about v1 that nobody has tested yet.
+Status: v0 is built and released as 0.1.0. The data service for [shared data](#6-shared-data) is built and not released yet. Section 9 lists what is still open.
 
 ## 1. Problem
 
@@ -33,29 +33,22 @@ Aeppchen gives those apps a governed home inside the company's own AWS account.
 
 ## 3. Roadmap
 
-| Version | Adds |
-|---|---|
-| **v0** | Plain HTML apps with a hosted library set, company login, sharing with people, versions, rollback |
-| **v1** | A backend and a Postgres database per app, migrations, logs |
-| **v2** | Sharing by identity-provider group, audit log view, more admin roles |
-| Later | Optional React template, Kubernetes driver, custom domains, scheduled jobs, file uploads |
+The plans are the [milestones on GitHub](https://github.com/gauravlanjekar/aeppchen/milestones).
 
 ## 4. App format
 
 ```
 my-app/
   app/               index.html, plus CSS, JavaScript and images as needed
-  api/               Hono on Node.js                (v1)
-  migrations/        numbered, forward-only .sql    (v1)
   compose.yaml       runs the app without Aeppchen
-  Dockerfile                                        (v1)
 ```
 
 Rules:
 
-- App code never imports a cloud SDK. In v1 the backend receives `DATABASE_URL`, and the signed-in user as a request header.
-- The backend is served under `/api` on the same origin as the frontend.
-- An exported app runs with `docker compose up`, or with any web server.
+- Apps have no server code of their own, and never import a cloud SDK. To save data they call a
+  [fixed API](#6-shared-data) on their own address.
+- An exported app runs with `docker compose up`, or with any web server. Its shared data is not included yet, and the data
+  API does not exist outside Aeppchen.
 
 ### Plain HTML, no build step
 
@@ -84,7 +77,7 @@ The content policy blocks public CDNs, and copying a chart library into every ap
 | Self-contained HTML | Deploys as is |
 | React component | The assistant rewrites simple ones as HTML. Complex ones are not supported in v0 |
 | Loads scripts from a CDN | Switched to a hosted library where one exists; otherwise included in the app's own files, which works up to 60 KB for each library |
-| Uses Claude-only features (storage, connectors, calling Claude) | Rejected, with a message naming the feature |
+| Uses Claude-only features (storage, connectors, calling Claude) | Rejected, with a message naming the feature. Shared data does not replace them yet |
 
 Deploying gives a warning for code that the content policy blocks, such as modules, fonts, frames or images from other sites. The patterns come from comparing them with what Chromium really blocks, for one real artifact and 26 samples. They cannot find an address that code puts together while running.
 
@@ -100,7 +93,8 @@ Employee ──► CloudFront  *.apps.company.com
                      1. check the session cookie, or redirect to login
                      2. look up the app's current version
                      3. rewrite to /{appId}/{versionId}/...
-                └─► S3 (private, reachable only by CloudFront)
+                ├─► S3 (private, reachable only by CloudFront)
+                └─► data Lambda ──► DynamoDB    shared data, only /_aeppchen/data/*
 ```
 
 ### Login
@@ -130,7 +124,58 @@ Each app has a session number (epoch) in the KeyValueStore, next to its live ver
 - **Subdomains of the company domain are allowed**, with risks that the [installation guide](install.md) explains. A separate domain is safer.
 - **Dedicated AWS account recommended** for the installation.
 
-## 6. MCP tools (v0)
+## 6. Shared data
+
+Apps can save data that is the same for everyone who opens them.
+
+**Status:** the data service and the tool that controls who may change data are built. They are not tested on a real AWS
+installation yet. The helper code, the starter app and the instructions that teach an assistant to use it are not built, and
+neither are export and restore of the data.
+
+### Decision
+
+Aeppchen offers one fixed HTTP API under `/_aeppchen/data/` on each app's address. One Lambda answers it and stores records
+in one DynamoDB table. Apps bring **no server code and no SQL**.
+
+Reasons:
+
+- **Costs nothing when idle** to run. Stored data and backups cost a little.
+- **Nothing to migrate.** Records are JSON, so a new version of an app needs no change to a database.
+- **No app code on the server**, so there is nothing of an app's to build, review or isolate there.
+- **Replaceable.** Apps see only the API, and only one file of code knows how records are stored in DynamoDB.
+
+What we give up:
+
+- No queries, sorting, filtering or reports on the server. An app reads a collection page by page and does the rest in the
+  browser. The order of records means nothing.
+- No relations between records, and no changes that cover several records at once.
+- No partial changes: saving replaces the whole record.
+- No live updates. An app asks whether something changed.
+- No undo and no history for records.
+- One table for all apps. They are kept apart by code, not by separate permissions.
+- Small apps only: by default 10,000 records and 20 MB for each app, and 100 KB for each record.
+- An app that needs its own backend or a relational database does not fit.
+
+### API
+
+| Request | Does |
+|---|---|
+| `GET /_aeppchen/data/` | Returns a number that changes with every change, the number of records, their size, and whether the person may change them |
+| `GET /_aeppchen/data/{collection}?after={id}` | One page of records |
+| `GET /_aeppchen/data/{collection}/{id}` | One record |
+| `PUT /_aeppchen/data/{collection}/{id}` with `{ rev, data }` | Creates (`rev` 0) or replaces a record |
+| `DELETE /_aeppchen/data/{collection}/{id}?rev={rev}` | Deletes a record |
+
+- The browser makes the ID of a record, a UUID, once for each action of a person. A create that is repeated after a lost
+  reply therefore does not make a second record.
+- Every change names the revision it is based on. If someone else changed the record meanwhile, the reply is 409 with the
+  current record.
+- **Writes need the SHA-256 of the body** in the header `x-amz-content-sha256`, also the empty body of DELETE. CloudFront
+  signs the request to the Lambda, and AWS refuses it without the hash.
+
+Who may do what, and what is checked, is described for [security teams](security.md#shared-data).
+
+## 7. MCP tools
 
 | Tool | Purpose |
 |---|---|
@@ -143,7 +188,8 @@ Each app has a session number (epoch) in the KeyValueStore, next to its live ver
 | `rollback` | Make an earlier version live |
 | `export_app` | A link where the owner downloads the app as a zip file |
 | `set_access` | Private, named people, or the whole company |
-| `set_online` / `delete_app` | Take an app offline or bring it back; delete it with 30 days to undo |
+| `set_data_access` | Who can change and delete an app's shared data: only the owner, or everyone who can open it |
+| `set_online` / `delete_app` | Take an app offline or bring it back; delete it with 23 days to undo |
 | `erase_version` | Erase one old version for good |
 
 - Callers sign in with OAuth, backed by the company's identity provider. Every call acts as that employee.
@@ -151,8 +197,9 @@ Each app has a session number (epoch) in the KeyValueStore, next to its live ver
 - Each time Claude renews its access, Aeppchen asks the login provider whether the account still exists. For that it keeps the provider's refresh token, encrypted with a KMS key.
 - Guests can open apps they are invited to by name, and nothing else.
 - `deploy` and `publish` take the version the change was based on, and fail if someone else has deployed since.
-- An assistant can delete an app only with 30 days to undo. It can erase a single old version for good. Only an admin can erase an app at once.
-- Opening an app to the whole company needs the owner's click on a page of Aeppchen, so that hidden instructions in a document cannot make an assistant do it.
+- An assistant can delete an app only with 23 days to undo. Its shared data is then gone from backups about 30 days after
+  deleting. It can erase a single old version for good. Only an admin can erase an app at once.
+- Opening an app to the whole company, or letting everyone change its shared data, needs the owner's click on a page of Aeppchen, so that hidden instructions in a document cannot make an assistant do it.
 - Limits on size, versions, apps and changes per hour protect against mistakes and assistants stuck in a loop.
 - Every change is recorded as an event.
 
@@ -162,23 +209,6 @@ Roles are **owner** and **viewer**. Only owners change an app or its access. Adm
 
 A **skill** is delivered by the connector itself, through the MCP Skills extension, so users install nothing and it updates with the server. `get_started` serves the same files to clients that cannot load skills. It teaches the assistant the app format, the template, the hosted libraries, artifact conversion and the deploy steps.
 
-## 7. v1 direction
-
-Not final, but v0 should not block it.
-
-- **Backend:** one Lambda per app, each with its own minimal IAM role, routed from `/api/*`.
-- **Database:** one Aurora Serverless v2 Postgres cluster, with a database and a login per app.
-- **Migrations:** run by the platform before the new version goes live. Destructive statements need explicit confirmation from the user, and a per-app dump is taken first. A cluster snapshot is not enough, because it cannot restore a single app.
-- **Rollback:** restores code, not data. Migrations should therefore remain compatible with the previous version.
-- **Network:** backends have no internet access by default.
-- **Driver interface:** AWS-specific deployment code stays behind one interface, so Kubernetes can be added later.
-
-Known issues to resolve:
-
-- Aurora takes roughly 15 seconds or more to resume from a pause **[verify]**. Admins choose between cheaper and always warm.
-- Many Lambdas can exhaust Postgres connections. Start with one connection per instance and a concurrency limit per app. RDS Proxy may prevent Aurora from pausing **[verify]**.
-- CloudFront's access control for Lambda function URLs may require browsers to send a body hash on writes **[verify]**. API Gateway is the fallback.
-
 ## 8. Technology
 
 | Area | Choice |
@@ -186,6 +216,7 @@ Known issues to resolve:
 | Language | TypeScript throughout |
 | Installation | One Terraform module |
 | Per-app resources | Created by the control plane, not Terraform |
+| Shared data | DynamoDB behind a fixed API, see [section 6](#6-shared-data) |
 | Tests | Run locally against simulated AWS services and a simulated login provider |
 
 ```
@@ -201,6 +232,7 @@ infra/terraform           installation module
 - An independent security review
 - Trying about ten real artifacts, and recording what breaks
 - Measuring the edge function's compute use
+- Trying [shared data](operations.md#testing-shared-data-after-deploying) on a real AWS installation
 - A pilot company. It should also tell us whether a public address behind the company login is acceptable. An AWS WAF IP allowlist is the first answer if not. VPN-only access would need a different entry point
 
 ## 10. Lessons so far

@@ -31,15 +31,31 @@ Always look at an app yourself before you share it. Claude can make mistakes in 
 - **Everyone who can open an app can read all of its data**, including data the page does not show.
 - Admins see the name, owner and history of every app, but cannot open yours unless you share it with them.
 
+## Shared data
+
+Aeppchen can now store data that an app shares between everyone who opens it. This is a first step: **Claude does not know
+yet how to build apps that use it**, and there is no starter app. So an app that you build with Claude today does not share
+data.
+
+For an app that does use it:
+
+- Everyone who can open the app can read all of its shared data, and can see who created and last changed each record.
+- Only you, the owner, can change it at first. Ask "Who can change the data of `team-budget`?" to see the setting.
+- You can ask to let everyone who can open the app change and delete it, including people you invite later. Claude gives
+  you a link, and you confirm it with your own click. Changes and deletions cannot be undone.
+- You can go back to "only me" at any time, without a click.
+
 ## Before you put data in an app
 
 - Follow your company's rules for where data may be stored. Claude sees the data when it builds the app.
 - Never include passwords or keys.
-- What visitors type into an app stays in their own browser. Other people do not see it, and it is not backed up.
+- What visitors type into an app stays in their own browser, unless the app uses [shared data](#shared-data). What stays in
+  the browser is not seen by other people and is not backed up.
+- A downloaded copy of an app does not include its shared data.
 
 ## Deleting
 
-- "Delete `team-budget`" takes it offline at once and erases it after 30 days. Until then, you can bring it back.
+- "Delete `team-budget`" takes it offline at once and erases it after 23 days, with its shared data. Until then, you can bring it back.
 - Published something by mistake? Ask Claude to deploy a corrected version, and then to **erase** the old one. That cannot be
   undone. To erase a whole app at once, ask an admin.
 
