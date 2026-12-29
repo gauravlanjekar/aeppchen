@@ -4,8 +4,8 @@ import { readFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import vm from "node:vm";
-import { CreateTableCommand, DynamoDBClient } from "@aws-sdk/client-dynamodb";
-import { DynamoDBDocumentClient } from "@aws-sdk/lib-dynamodb";
+import { ConditionalCheckFailedException, CreateTableCommand, DynamoDBClient, TransactionCanceledException } from "@aws-sdk/client-dynamodb";
+import { DeleteCommand, DynamoDBDocumentClient, GetCommand, PutCommand, TransactWriteCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
 import { getRequestListener } from "@hono/node-server";
 // @ts-expect-error no types
 import dynalite from "dynalite";
@@ -20,6 +20,63 @@ export const VIEWER_SECRET = "viewer-secret";
 const skillFile = (name: string) => readFileSync(new URL(`../../../skill/aeppchen/${name}`, import.meta.url), "utf8");
 export const guide = { skill: skillFile("SKILL.md"), template: skillFile("template.html") };
 export const viewUrl = (app: string) => `https://${app}.apps.test`;
+export const DATA_TABLE = "aeppchen-data";
+
+/** `before` sees every command for the data table before it runs. It can wait, or throw to make the command fail. */
+export type DataHooks = { before?: (command: any) => unknown };
+
+export const transactionCancelled = (...codes: string[]) =>
+  new TransactionCanceledException({ message: "Transaction cancelled", $metadata: {}, CancellationReasons: codes.map((Code) => ({ Code })) });
+
+/**
+ * dynalite has no transactions. This stand-in runs each Put or Update with its own condition, and puts back what was
+ * there if one is refused. Commands for the data table run one at a time, so nobody sees a transaction half done.
+ */
+function addTransactions(db: DynamoDBDocumentClient, hooks: DataHooks) {
+  const send = db.send.bind(db) as (command: any, options?: any) => Promise<any>;
+  let queue: Promise<unknown> = Promise.resolve();
+  const alone = (work: () => Promise<unknown>) => {
+    const result = queue.then(work);
+    queue = result.catch(() => {});
+    return result;
+  };
+
+  const transact = async (writes: any[]) => {
+    const undo: (() => Promise<unknown>)[] = [];
+    const codes: string[] = [];
+    try {
+      for (const { Put, Update } of writes) {
+        const { TableName } = Put ?? Update;
+        const Key = Put ? { pk: Put.Item.pk, sk: Put.Item.sk } : Update.Key;
+        const { Item } = await send(new GetCommand({ TableName, Key }));
+        try {
+          await send(Put ? new PutCommand(Put) : new UpdateCommand(Update));
+          codes.push("None");
+          undo.push(() => send(Item ? new PutCommand({ TableName, Item }) : new DeleteCommand({ TableName, Key })));
+        } catch (err) {
+          if (!(err instanceof ConditionalCheckFailedException)) throw err;
+          codes.push("ConditionalCheckFailed");
+        }
+      }
+      if (codes.some((code) => code !== "None")) throw transactionCancelled(...codes);
+      return {};
+    } catch (err) {
+      for (const restore of undo) await restore();
+      throw err;
+    }
+  };
+
+  db.send = (async (command: any, options?: any) => {
+    const transaction = command instanceof TransactWriteCommand;
+    if (!transaction && command.input.TableName !== DATA_TABLE) return send(command, options);
+    await hooks.before?.(command);
+    return alone(async () => {
+      if (!transaction) return send(command, options);
+      if (options?.abortSignal?.aborted) throw Object.assign(new Error("Request aborted"), { name: "AbortError" });
+      return transact(command.input.TransactItems!);
+    });
+  }) as typeof db.send;
+}
 
 /** What a browser gets from an app's address. `forwarded` is a data request on its way to the data Lambda. */
 type Seen = { status: number; location?: string; cookie?: string; body?: string; cacheControl?: string; referrerPolicy?: string; forwarded?: { method: string; uri: string; cookie?: string } };
@@ -45,7 +102,14 @@ export async function start(limits: Partial<Limits> = {}) {
       KeySchema: [{ AttributeName: "ownerSub", KeyType: "HASH" }, { AttributeName: "pk", KeyType: "RANGE" }],
     }],
   }));
+  await client.send(new CreateTableCommand({
+    TableName: DATA_TABLE, BillingMode: "PAY_PER_REQUEST",
+    AttributeDefinitions: ["pk", "sk"].map((AttributeName) => ({ AttributeName, AttributeType: "S" as const })),
+    KeySchema: [{ AttributeName: "pk", KeyType: "HASH" }, { AttributeName: "sk", KeyType: "RANGE" }],
+  }));
   const db = DynamoDBDocumentClient.from(client, { marshallOptions: { removeUndefinedValues: true } });
+  const dataHooks: DataHooks = {};
+  addTransactions(db, dataHooks);
 
   const objects = new Map<string, Uint8Array>();
   const kv = new Map<string, string>([["session_secret", VIEWER_SECRET]]);
@@ -113,5 +177,5 @@ export async function start(limits: Partial<Limits> = {}) {
     for (const s of [api, dynamo]) { s.close(); s.closeAllConnections?.(); }
     client.destroy();
   };
-  return { base, db, apps, kv, objects, edge, files, idp, view, stop };
+  return { base, db, dataHooks, apps, kv, objects, edge, files, idp, view, stop };
 }
