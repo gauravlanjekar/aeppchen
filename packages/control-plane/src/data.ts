@@ -41,7 +41,8 @@ type Write = NonNullable<TransactWriteCommandInput["TransactItems"]>[number];
 
 const COLLECTION = /^[a-z][a-z0-9-]{0,29}$/;
 const ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-const WRITE_MILLISECONDS = 2000;
+/** How long a write may take in all, so that it cannot be stored long after access ended. */
+export const WRITE_MILLISECONDS = 2000;
 const WRITE_ATTEMPTS = 5;
 const RETRY_WAIT_MILLISECONDS = 50;
 /** Reasons for a cancelled transaction after which nothing was stored and trying again can work. */
@@ -109,18 +110,18 @@ function toText(data: unknown): string {
 export class Data {
   readonly #db: DynamoDBDocumentClient;
   readonly #table: string;
-  readonly #limits: DataLimits;
+  readonly limits: Readonly<DataLimits>;
   /** Who was refused in the current minute, so that asking again costs no write. */
   readonly #refused = { minute: 0, who: new Set<string>() };
 
   constructor(deps: { db: DynamoDBDocumentClient; table: string; limits?: Partial<DataLimits> }) {
     this.#db = deps.db;
     this.#table = deps.table;
-    this.#limits = { ...DATA_LIMITS, ...deps.limits };
+    this.limits = { ...DATA_LIMITS, ...deps.limits };
   }
 
   get #maxBytes() {
-    return this.#limits.dataMegabytesPerApp * 1024 ** 2;
+    return this.limits.dataMegabytesPerApp * 1024 ** 2;
   }
 
   // ---- Reading ----
@@ -166,8 +167,8 @@ export class Data {
     checkWrite(collection, id, rev);
     const text = toText(data);
     const bytes = Buffer.byteLength(text);
-    if (bytes > this.#limits.recordKilobytes * 1024) {
-      throw new DataError("too_large", `A record can be at most ${this.#limits.recordKilobytes} KB.`);
+    if (bytes > this.limits.recordKilobytes * 1024) {
+      throw new DataError("too_large", `A record can be at most ${this.limits.recordKilobytes} KB.`);
     }
     const now = new Date().toISOString();
     const who = { sub: person.sub, email: person.email };
@@ -198,7 +199,7 @@ export class Data {
       this.#counting(app, "ADD #records :one, #bytes :bytes, #change :one",
         "attribute_not_exists(#closed) AND (attribute_not_exists(#records) OR (#records < :maxRecords AND #bytes <= :room))",
         { "#records": "records", "#bytes": "bytes" },
-        { ":bytes": item.bytes, ":maxRecords": this.#limits.recordsPerApp, ":room": this.#maxBytes - item.bytes }),
+        { ":bytes": item.bytes, ":maxRecords": this.limits.recordsPerApp, ":room": this.#maxBytes - item.bytes }),
       access, signal);
     if (!failed) return { record: toRecord(item), created: true };
     if (!failed.record) return this.#refuseByCounters(app, signal);
@@ -326,8 +327,8 @@ export class Data {
         ConditionExpression: changing ? `(${below}) AND (attribute_not_exists(#changes) OR #changes < :maxChanges)` : below,
         ExpressionAttributeNames: { "#expires": "expires", "#requests": "requests", ...(changing && { "#changes": "changes" }) },
         ExpressionAttributeValues: {
-          ":expires": (minute + 2) * 60, ":one": 1, ":max": this.#limits.requestsPerMinute,
-          ...(changing && { ":maxChanges": this.#limits.changesPerMinute }),
+          ":expires": (minute + 2) * 60, ":one": 1, ":max": this.limits.requestsPerMinute,
+          ...(changing && { ":maxChanges": this.limits.changesPerMinute }),
         },
       }));
     } catch (err) {

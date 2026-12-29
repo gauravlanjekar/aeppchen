@@ -10,10 +10,16 @@ import { getRequestListener } from "@hono/node-server";
 // @ts-expect-error no types
 import dynalite from "dynalite";
 import { Apps, type Edge, type Files, type Limits } from "../src/apps.ts";
+import { createDataHttp } from "../src/data-http.ts";
+import { Data, type DataLimits } from "../src/data.ts";
 import { Grants, type Vault } from "../src/grants.ts";
 import { createHttp } from "../src/http.ts";
 import { oidcClient } from "../src/oidc.ts";
+import { sha256 } from "../src/tokens.ts";
 import { startIdp } from "./fake-idp.js";
+
+const FUNCTION_HOST = "data.lambda-url.test";
+export type DataRequest = { method?: string; cookie?: string; query?: Record<string, string>; headers?: Record<string, string>; body?: string };
 
 export const SECRET = "oauth-secret";
 export const VIEWER_SECRET = "viewer-secret";
@@ -177,5 +183,29 @@ export async function start(limits: Partial<Limits> = {}) {
     for (const s of [api, dynamo]) { s.close(); s.closeAllConnections?.(); }
     client.destroy();
   };
-  return { base, db, dataHooks, apps, kv, objects, edge, files, idp, view, stop };
+  /**
+   * The data API as browsers reach it: through viewer.js, then with the Host of a function URL. `api` is the same
+   * without the edge in front. Each call makes its own, with its own limits.
+   */
+  const dataSite = (limits: Partial<DataLimits> = {}) => {
+    const api = createDataHttp({
+      data: new Data({ db, table: DATA_TABLE, limits }), db, table: "aeppchen", appsDomain: "apps.test", secret: async () => VIEWER_SECRET,
+    });
+    const request = async (app: string, uri: string, { method = "GET", cookie = "", query = {}, headers = {}, body }: DataRequest = {}): Promise<Response> => {
+      const seen = await view(app, uri, cookie, query, headers, method);
+      if (!seen.forwarded) {
+        return new Response(seen.body, { status: seen.status, headers: seen.cacheControl ? { "cache-control": seen.cacheControl } : {} });
+      }
+      // Lambda refuses a body whose hash CloudFront was not told.
+      if (method === "PUT" && headers["x-amz-content-sha256"] !== sha256(body ?? "")) {
+        return Response.json({ message: "The request signature we calculated does not match the signature you provided." }, { status: 403 });
+      }
+      return api.request(`https://${FUNCTION_HOST}${seen.forwarded.uri}?${new URLSearchParams(query)}`, {
+        method, body, headers: { ...headers, host: FUNCTION_HOST, cookie: `__Host-aeppchen=${seen.forwarded.cookie}` },
+      });
+    };
+    return { api, request };
+  };
+
+  return { base, db, dataHooks, dataSite, apps, kv, objects, edge, files, idp, view, stop };
 }
