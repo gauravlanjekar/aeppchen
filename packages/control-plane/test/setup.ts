@@ -21,6 +21,9 @@ const skillFile = (name: string) => readFileSync(new URL(`../../../skill/aeppche
 export const guide = { skill: skillFile("SKILL.md"), template: skillFile("template.html") };
 export const viewUrl = (app: string) => `https://${app}.apps.test`;
 
+/** What a browser gets from an app's address. `forwarded` is a data request on its way to the data Lambda. */
+type Seen = { status: number; location?: string; cookie?: string; body?: string; cacheControl?: string; referrerPolicy?: string; forwarded?: { method: string; uri: string; cookie?: string } };
+
 const listen = async (server: Server) => {
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
@@ -84,16 +87,22 @@ export async function start(limits: Partial<Limits> = {}) {
   const handler = vm.runInNewContext(`${source}\nhandler`, { cf, crypto, Date });
 
   /** Requests an app's address the way CloudFront would. */
-  const view = async (app: string, uri = "/", cookie = "", query: Record<string, string> = {}, headers: Record<string, string> = {}) => {
+  const view = async (app: string, uri = "/", cookie = "", query: Record<string, string> = {}, headers: Record<string, string> = {}, method = "GET"): Promise<Seen> => {
     const out = await handler({
       request: {
-        method: "GET", uri, headers: { host: { value: `${app}.apps.test` }, ...Object.fromEntries(Object.entries(headers).map(([k, value]) => [k, { value }])) },
+        method, uri, headers: { host: { value: `${app}.apps.test` }, ...Object.fromEntries(Object.entries(headers).map(([k, value]) => [k, { value }])) },
         querystring: Object.fromEntries(Object.entries(query).map(([k, value]) => [k, { value }])),
         cookies: cookie ? { "__Host-aeppchen": { value: cookie } } : {},
       },
     });
     if (out.statusCode) {
-      return { status: out.statusCode as number, location: out.headers.location?.value as string | undefined, cookie: out.cookies?.["__Host-aeppchen"]?.value as string | undefined };
+      const json = out.headers["content-type"]?.value === "application/json";
+      const referrerPolicy = out.headers["referrer-policy"]?.value as string | undefined;
+      return { status: out.statusCode as number, location: out.headers.location?.value as string | undefined, cookie: out.cookies?.["__Host-aeppchen"]?.value as string | undefined, ...(json && { body: out.body as string, cacheControl: out.headers["cache-control"]?.value as string }), ...(referrerPolicy && { referrerPolicy }) };
+    }
+    // A data request that is let through would reach the data Lambda. The simulation ends here.
+    if (out.uri.startsWith("/_aeppchen/data/")) {
+      return { status: 200, forwarded: { method: out.method as string, uri: out.uri as string, cookie: out.cookies["__Host-aeppchen"]?.value as string | undefined } };
     }
     const body = objects.get(out.uri.slice(1));
     return { status: body ? 200 : 403, body: body && Buffer.from(body).toString() };

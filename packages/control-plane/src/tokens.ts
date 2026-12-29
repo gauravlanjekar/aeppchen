@@ -22,11 +22,32 @@ export function unseal<T>(secret: string, type: string, token: unknown): T | nul
   return parsed.type === type && parsed.exp > now() ? (parsed.data as T) : null;
 }
 
+/** `sub` is the permanent user ID. An email address can later belong to someone else. */
+type Person = { sub: string; email: string };
+
 /**
  * Lets a browser start a session on an app's own address. packages/edge/viewer.js parses this format:
- * kind.app.epoch.expiry.hex(email).hex(hmac), where kind is x (exchange) or s (session).
+ * kind.app.epoch.expiry.hex(JSON {sub, email}).hex(hmac), where kind is x2 (exchange) or s2 (session).
  */
-export function viewerToken(secret: string, kind: "x" | "s", app: string, epoch: number, email: string, seconds: number): string {
-  const text = [kind, app, epoch, now() + seconds, Buffer.from(email).toString("hex")].join(".");
+export function viewerToken(secret: string, kind: "x2" | "s2", app: string, epoch: number, { sub, email }: Person, seconds: number): string {
+  const text = [kind, app, epoch, now() + seconds, Buffer.from(JSON.stringify({ sub, email })).toString("hex")].join(".");
   return `${text}.${mac(secret, text, "hex")}`;
+}
+
+/** Checks the session cookie that viewer.js sets. The caller must still compare app and epoch with the app's current state. */
+export function readSession(secret: string | undefined, cookie: unknown): (Person & { app: string; epoch: number }) | null {
+  if (!secret) return null; // Node accepts an empty HMAC key, so anyone could sign
+  const parts = String(cookie ?? "").split(".");
+  if (parts.length !== 6) return null;
+  const [kind, app, epoch, expires, person, signature] = parts as [string, string, string, string, string, string];
+  if (kind !== "s2" || !same(signature, mac(secret, parts.slice(0, 5).join("."), "hex")) || !(Number(expires) > now())) return null;
+  let parsed: Partial<Person> | null;
+  try {
+    parsed = JSON.parse(Buffer.from(person, "hex").toString());
+  } catch {
+    return null;
+  }
+  const { sub, email } = parsed ?? {};
+  if (typeof sub !== "string" || !sub || typeof email !== "string" || !email) return null;
+  return { app, epoch: Number(epoch), sub, email };
 }

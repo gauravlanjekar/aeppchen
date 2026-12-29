@@ -274,7 +274,7 @@ export function createHttp(deps: {
     if (!app) {
       return c.html(page("No access", html`<p><b>${user.email}</b> cannot open <b>${next.app}</b>, or it does not exist. Ask its owner to invite you.</p>`), 403);
     }
-    return c.redirect(`${viewUrl(app.name)}/_aeppchen/session?t=${viewerToken(await viewerSecret(), "x", app.name, app.epoch, user.email, 60)}`, 302);
+    return c.redirect(`${viewUrl(app.name)}/_aeppchen/session?t=${viewerToken(await viewerSecret(), "x2", app.name, app.epoch, user, 60)}`, 302);
   });
 
   return http;

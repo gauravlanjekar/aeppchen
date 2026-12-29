@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { createHmac } from "node:crypto";
 import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { createRequire } from "node:module";
@@ -14,12 +15,16 @@ import { SkillsClient } from "@modelcontextprotocol/client/ext/skills";
 import { GRANT_SECONDS } from "../src/grants.ts";
 import { allowedRedirect } from "../src/http.ts";
 import { warnings } from "../src/tools.ts";
-import { seal, sha256, unseal, viewerToken } from "../src/tokens.ts";
+import { readSession, seal, sha256, unseal, viewerToken } from "../src/tokens.ts";
 import { guide, SECRET, start, VIEWER_SECRET } from "./setup.ts";
 
 const CALLBACK = "http://localhost:3118/callback";
 const page = "<!doctype html><h1>Première démo ✓</h1>";
 const index = (content = page) => [{ path: "index.html", content }];
+const someone = { sub: "oid-a", email: "a@example.com" };
+/** The edge's answer to a link that does not work: the same address without the token. */
+const toWaiting = { status: 302, location: "/_aeppchen/session", cookie: undefined, referrerPolicy: "no-referrer" };
+const waiting = { status: 200, location: undefined, cookie: undefined, referrerPolicy: "no-referrer" };
 const unsealIgnoringTime = (token: string) => JSON.parse(Buffer.from(token.split(".")[0]!, "base64url").toString()).data;
 let env: Awaited<ReturnType<typeof start>>;
 let olivia: Awaited<ReturnType<typeof connectAs>>;
@@ -134,11 +139,11 @@ test("the edge refuses forged, expired and foreign sessions", async () => {
   const epoch = 1;
   const bad = {
     "another app's session": mine,
-    "changed app name": mine.replace("s.demo.", "s.other."),
-    expired: viewerToken(VIEWER_SECRET, "s", "other", epoch, "a@example.com", -1),
-    "exchange token": viewerToken(VIEWER_SECRET, "x", "other", epoch, "a@example.com", 60),
-    "old epoch": viewerToken(VIEWER_SECRET, "s", "other", 0, "a@example.com", 60),
-    "wrong secret": viewerToken("nope", "s", "other", epoch, "a@example.com", 60),
+    "changed app name": mine.replace("s2.demo.", "s2.other."),
+    expired: viewerToken(VIEWER_SECRET, "s2", "other", epoch, someone, -1),
+    "exchange token": viewerToken(VIEWER_SECRET, "x2", "other", epoch, someone, 60),
+    "old epoch": viewerToken(VIEWER_SECRET, "s2", "other", 0, someone, 60),
+    "wrong secret": viewerToken("nope", "s2", "other", epoch, someone, 60),
     garbage: "a.b",
   };
   for (const [name, cookie] of Object.entries(bad)) assert.equal((await env.view("other", "/", cookie)).status, 302, name);
@@ -151,8 +156,155 @@ test("the edge refuses forged, expired and foreign sessions", async () => {
     assert.equal((await env.view("other", uri, good)).status, 404, uri);
   }
   // A session cannot be exchanged for a longer one, and a failed exchange must not redirect in a loop.
-  assert.deepEqual(await env.view("other", "/_aeppchen/session", "", { t: good }), { status: 200, location: undefined, cookie: undefined });
+  const badLinks = {
+    ...bad,
+    "exchange token": good, // a session where the link's token belongs
+    "expired link": viewerToken(VIEWER_SECRET, "x2", "other", epoch, someone, -1),
+    "old epoch link": viewerToken(VIEWER_SECRET, "x2", "other", 0, someone, 60),
+    "another app's link": viewerToken(VIEWER_SECRET, "x2", "demo", epoch, someone, 60),
+    "wrongly signed link": viewerToken("nope", "x2", "other", epoch, someone, 60),
+    empty: "",
+  };
+  for (const [name, t] of Object.entries(badLinks)) assert.deepEqual(await env.view("other", "/_aeppchen/session", "", { t }), toWaiting, name);
   assert.equal((await env.view("does-not-exist")).location, `${env.base}/login?app=does-not-exist`);
+});
+
+/** A token with any content, signed as viewerToken signs. */
+const signed = (parts: (string | number)[], secret = VIEWER_SECRET) => `${parts.join(".")}.${createHmac("sha256", secret).update(parts.join(".")).digest("hex")}`;
+const hex = (text: string) => Buffer.from(text).toString("hex");
+const later = () => Math.floor(Date.now() / 1000) + 60;
+const signedOut = {
+  status: 401, location: undefined, cookie: undefined, cacheControl: "private, no-store",
+  body: '{"error":"signed_out","message":"You are signed out. Reload the page to sign in again."}',
+};
+const DATA = "/_aeppchen/data/tasks";
+
+test("T-001 #1: the login cookie names the person's permanent ID and email", async () => {
+  await olivia.call("deploy", { app: "who", files: index() });
+  assert.deepEqual(readSession(VIEWER_SECRET, await sessionFor("who", "olivia")), { app: "who", epoch: 1, sub: "oid-olivia", email: "olivia@example.com" });
+
+  await shareWithCompany("who", "olivia"); // invitations accept only ASCII addresses
+  const claims = env.idp.overrides as Record<string, string>;
+  try {
+    Object.assign(claims, { oid: "oid-zoé", preferred_username: "Zoé@example.com" });
+    const session = readSession(VIEWER_SECRET, await sessionFor("who", "zoe"));
+    assert.deepEqual([session?.sub, session?.email], ["oid-zoé", "zoé@example.com"]);
+  } finally {
+    for (const k of Object.keys(claims)) delete claims[k];
+  }
+});
+
+test("T-001 #2: readSession refuses everything that is not a valid session", () => {
+  const who = hex(JSON.stringify(someone));
+  const good = viewerToken(VIEWER_SECRET, "s2", "demo", 1, someone, 60);
+  const [kind, app, epoch, expires, , signature] = good.split(".") as string[];
+  assert.ok(readSession(VIEWER_SECRET, good), "the control case");
+  const bad: Record<string, string | undefined> = {
+    "no cookie": undefined,
+    "wrong secret": viewerToken("nope", "s2", "demo", 1, someone, 60),
+    expired: viewerToken(VIEWER_SECRET, "s2", "demo", 1, someone, -1),
+    "exchange token": viewerToken(VIEWER_SECRET, "x2", "demo", 1, someone, 60),
+    "old s token": signed(["s", "demo", 1, later(), hex(someone.email)]),
+    "old s token with new content": signed(["s", "demo", 1, later(), who]),
+    "changed app": good.replace(".demo.", ".other."),
+    "changed epoch": good.replace(".demo.1.", ".demo.2."),
+    "changed person": [kind, app, epoch, expires, hex('{"sub":"x","email":"x"}'), signature].join("."),
+    "missing part": signed(["s2", "demo", 1, later()]),
+    "seventh part": `${good}.x`,
+    "signed seventh part": signed(["s2", "demo", 1, later(), who, "x"]),
+  };
+  const contents = [
+    "not JSON", "null", '"text"', "[]", "{}", '{"sub":"a"}', '{"email":"a"}', '{"sub":"","email":"a"}', '{"sub":"a","email":""}',
+    '{"sub":1,"email":"a"}', '{"sub":"a","email":["a"]}',
+  ];
+  for (const content of contents) bad[content] = signed(["s2", "demo", 1, later(), hex(content)]);
+  for (const [name, cookie] of Object.entries(bad)) assert.equal(readSession(VIEWER_SECRET, cookie), null, name);
+  for (const secret of ["", undefined]) {
+    assert.equal(readSession(secret, signed(["s2", "demo", 1, later(), who], "")), null, `secret ${secret}`);
+    assert.equal(readSession(secret, good), null, `secret ${secret}`);
+  }
+});
+
+test("T-001 #3: with a session, data requests leave the edge unchanged", async () => {
+  await olivia.call("deploy", { app: "with-data", files: index() });
+  const session = await sessionFor("with-data", "olivia");
+  for (const method of ["GET", "PUT", "DELETE"]) {
+    assert.deepEqual(await env.view("with-data", DATA, session, {}, {}, method), { status: 200, forwarded: { method, uri: DATA, cookie: session } }, method);
+  }
+  // The "anything changed?" check and a single record are data paths too.
+  for (const uri of ["/_aeppchen/data/", `${DATA}/0b7e9c52-1f7a-4a3e-9d5a-2f2f6c1d8e11`]) {
+    assert.deepEqual(await env.view("with-data", uri, session), { status: 200, forwarded: { method: "GET", uri, cookie: session } }, uri);
+  }
+});
+
+test("T-001 #4: without a valid session a data request gets 401 signed_out, never a redirect", async () => {
+  await olivia.call("deploy", { app: "locked-data", files: index() });
+  const session = await sessionFor("locked-data", "olivia");
+  const bad = {
+    "no session": "",
+    "old epoch": viewerToken(VIEWER_SECRET, "s2", "locked-data", 0, someone, 60),
+    "another app's session": viewerToken(VIEWER_SECRET, "s2", "demo", 1, someone, 60),
+    "old s cookie": signed(["s", "locked-data", 1, later(), hex(someone.email)]),
+  };
+  for (const [name, cookie] of Object.entries(bad)) assert.deepEqual(await env.view("locked-data", DATA, cookie), signedOut, name);
+  assert.deepEqual(await env.view("no-such-app", DATA, session), signedOut, "no such app");
+  const secret = env.kv.get("session_secret")!;
+  env.kv.delete("session_secret");
+  try {
+    for (const method of ["GET", "PUT", "DELETE"]) assert.deepEqual(await env.view("locked-data", DATA, session, {}, {}, method), signedOut, `no secret, ${method}`);
+  } finally {
+    env.kv.set("session_secret", secret);
+  }
+});
+
+test("T-001 #4: an empty stored secret accepts no session, though anyone can sign with it", async () => {
+  await olivia.call("deploy", { app: "empty-secret", files: index() });
+  const person = hex(JSON.stringify(someone));
+  const cookie = signed(["s2", "empty-secret", 1, later(), person], "");
+  const secret = env.kv.get("session_secret")!;
+  env.kv.set("session_secret", "");
+  try {
+    assert.deepEqual(await env.view("empty-secret", DATA, cookie), signedOut);
+    assert.equal((await env.view("empty-secret", "/", cookie)).location, `${env.base}/login?app=empty-secret`);
+    assert.deepEqual(await env.view("empty-secret", "/_aeppchen/session", "", { t: signed(["x2", "empty-secret", 1, later(), person], "") }), toWaiting);
+  } finally {
+    env.kv.set("session_secret", secret);
+  }
+});
+
+test("T-001 #5: cookies and login links of the old kind are not accepted", async () => {
+  await olivia.call("deploy", { app: "upgraded", files: index() });
+  const email = hex("olivia@example.com");
+  const old = await env.view("upgraded", "/", signed(["s", "upgraded", 1, later(), email]));
+  assert.deepEqual([old.status, old.location], [302, `${env.base}/login?app=upgraded`]);
+  assert.deepEqual(await env.view("upgraded", "/_aeppchen/session", "", { t: signed(["x", "upgraded", 1, later(), email]) }), toWaiting);
+});
+
+test("a login link that fails leads once to the waiting page, at an address without the token", async () => {
+  await olivia.call("deploy", { app: "dead-link", files: index() });
+  const failThenFollow = async (app: string, why: string) => {
+    const first = await env.view(app, "/_aeppchen/session", "", { t: "bad" });
+    assert.deepEqual(first, toWaiting, why);
+    assert.deepEqual(await env.view(app, first.location!), waiting, why);
+  };
+  await failThenFollow("dead-link", "bad token");
+  await failThenFollow("no-such-app", "no such app");
+  const secret = env.kv.get("session_secret")!;
+  env.kv.delete("session_secret");
+  try {
+    await failThenFollow("dead-link", "no secret");
+  } finally {
+    env.kv.set("session_secret", secret);
+  }
+});
+
+test("T-001 #6: only paths below /_aeppchen/data/ are data paths", async () => {
+  await olivia.call("deploy", { app: "near-data", files: index() });
+  const session = await sessionFor("near-data", "olivia");
+  assert.equal((await env.view("near-data", DATA, session)).status, 200, "the control case");
+  for (const uri of ["/_aeppchen/data", "/_aeppchen/database/x", "/_aeppchen/data/../x"]) {
+    assert.equal((await env.view("near-data", uri, session)).status, 404, uri);
+  }
 });
 
 test("company login cannot be forged or finished in another browser", async () => {
