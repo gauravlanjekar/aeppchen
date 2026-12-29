@@ -1,5 +1,5 @@
 import { setTimeout as sleep } from "node:timers/promises";
-import { ConditionalCheckFailedException, TransactionCanceledException, TransactionConflictException } from "@aws-sdk/client-dynamodb";
+import { ConditionalCheckFailedException, TransactionCanceledException } from "@aws-sdk/client-dynamodb";
 import {
   DeleteCommand, GetCommand, QueryCommand, TransactWriteCommand, UpdateCommand,
   type DynamoDBDocumentClient, type TransactWriteCommandInput,
@@ -48,9 +48,14 @@ const RETRY_WAIT_MILLISECONDS = 50;
 /** Reasons for a cancelled transaction after which nothing was stored and trying again can work. */
 const PASSING = new Set(["TransactionConflict", "ThrottlingError", "ProvisionedThroughputExceeded"]);
 const CLOSE_ATTEMPTS = 5;
+/** Failures of erasing after which a later call can do what this one could not. */
+const LATER = new Set(["TransactionConflictException", "ProvisionedThroughputExceededException", "ThrottlingException", "RequestLimitExceeded"]);
+const canWait = (err: unknown) => LATER.has((err as Error).name);
 const MAX_DEPTH = 100;
 const DELETED_KEPT_SECONDS = 24 * 3600;
 const ERASED_AT_ONCE = 25;
+/** How long after closing an app a look for its records is sure to see every write that got in before. */
+const ERASE_SETTLE_MILLISECONDS = 10_000;
 
 const key = (app: string, sk: string) => ({ pk: `APP#${app}`, sk });
 const statsKey = (app: string) => key(app, "STATS");
@@ -113,11 +118,13 @@ export class Data {
   readonly limits: Readonly<DataLimits>;
   /** Who was refused in the current minute, so that asking again costs no write. */
   readonly #refused = { minute: 0, who: new Set<string>() };
+  readonly #settleMilliseconds: number;
 
-  constructor(deps: { db: DynamoDBDocumentClient; table: string; limits?: Partial<DataLimits> }) {
+  constructor(deps: { db: DynamoDBDocumentClient; table: string; limits?: Partial<DataLimits>; settleMilliseconds?: number }) {
     this.#db = deps.db;
     this.#table = deps.table;
     this.limits = { ...DATA_LIMITS, ...deps.limits };
+    this.#settleMilliseconds = deps.settleMilliseconds ?? ERASE_SETTLE_MILLISECONDS;
   }
 
   get #maxBytes() {
@@ -268,7 +275,7 @@ export class Data {
   }
 
   async #refuseByCounters(app: string, signal: AbortSignal): Promise<never> {
-    const stats = await this.#read<{ closed?: boolean }>(statsKey(app), signal);
+    const stats = await this.#read<{ closed?: number }>(statsKey(app), signal);
     if (stats?.closed) throw new DataError("signed_out", "This app is no longer available.");
     throw new DataError("full", "This app has reached the most data it can store.");
   }
@@ -344,40 +351,43 @@ export class Data {
 
   // ---- Erasing ----
 
-  /** Marks the app's counters as closed. Returns false if writes under way kept it from doing so. */
-  async #close(app: string, until: number): Promise<boolean> {
+  /**
+   * Marks the app's counters as closed, at `now` if they are not yet. Returns when that was first done, or undefined if
+   * writes under way or throttling kept it from being done.
+   */
+  async #close(app: string, now: number, until: number): Promise<number | undefined> {
     for (let attempt = 1; ; attempt++) {
       try {
-        await this.#db.send(new UpdateCommand({
-          TableName: this.#table, Key: statsKey(app), UpdateExpression: "SET #closed = :closed REMOVE #records, #bytes, #change",
+        const { Attributes } = await this.#db.send(new UpdateCommand({
+          TableName: this.#table, Key: statsKey(app), UpdateExpression: "SET #closed = if_not_exists(#closed, :now) REMOVE #records, #bytes, #change",
           ExpressionAttributeNames: { "#closed": "closed", "#records": "records", "#bytes": "bytes", "#change": "change" },
-          ExpressionAttributeValues: { ":closed": true },
+          // The role may not read items, so the time comes back from the update itself, and nothing but what was set.
+          ExpressionAttributeValues: { ":now": now }, ReturnValues: "UPDATED_NEW",
         }));
-        return true;
+        const closedAt: unknown = Attributes?.closed;
+        if (typeof closedAt !== "number") throw new Error("Closing an app's data returned no time.");
+        return closedAt;
       } catch (err) {
-        if (!(err instanceof TransactionConflictException)) throw err;
-        if (attempt === CLOSE_ATTEMPTS || Date.now() >= until) return false;
+        if (!canWait(err)) throw err;
+        if (attempt === CLOSE_ATTEMPTS || Date.now() >= until) return undefined;
       }
       await backOff(attempt);
     }
   }
 
-  /** Deletes all at once, and waits for all of them. Returns false if a write under way kept one from being deleted. */
+  /** Deletes all at once, and waits for all of them. Returns false if a write under way or throttling kept one from being deleted. */
   async #deleteAll(keys: Record<string, unknown>[]): Promise<boolean> {
     const results = await Promise.allSettled(keys.map((Key) => this.#db.send(new DeleteCommand({ TableName: this.#table, Key }))));
     const failures = results.flatMap((r) => (r.status === "rejected" ? [r.reason] : []));
-    const fault = failures.find((err) => !(err instanceof TransactionConflictException));
+    const fault = failures.find((err) => !canWait(err));
     if (fault) throw fault;
     return failures.length === 0;
   }
 
-  /** Removes every record of an app, for good. Returns false when it could not finish, for example by `until` (milliseconds): call it again later. */
-  async erase(app: string, until: number): Promise<boolean> {
-    // First, so that no write that is under way can leave a record behind.
-    if (!(await this.#close(app, until))) return false;
-    let start: Record<string, unknown> | undefined;
-    do {
-      const page = await this.#db.send(new QueryCommand({
+  /** A page of the keys of an app's records, or undefined if throttling kept it from being read. */
+  async #keys(app: string, start?: Record<string, unknown>) {
+    try {
+      return await this.#db.send(new QueryCommand({
         TableName: this.#table, ConsistentRead: true, ExclusiveStartKey: start,
         KeyConditionExpression: "#pk = :pk AND begins_with(#sk, :prefix)",
         // The control plane's role may read the keys only.
@@ -385,6 +395,28 @@ export class Data {
         ExpressionAttributeNames: { "#pk": "pk", "#sk": "sk" },
         ExpressionAttributeValues: { ":pk": key(app, "").pk, ":prefix": "REC#" },
       }));
+    } catch (err) {
+      if (!canWait(err)) throw err;
+      return undefined;
+    }
+  }
+
+  /**
+   * Removes every record of an app, for good. Returns false when it could not finish, for example by `until` (milliseconds),
+   * or cannot yet be sure to have found everything: call it again later.
+   */
+  async erase(app: string, until: number): Promise<boolean> {
+    // Taken before closing, so that the call that closes can never be the one that finishes, however slow it is.
+    const now = Date.now();
+    // First, so that no write that is under way can leave a record behind.
+    const closedAt = await this.#close(app, now, until);
+    if (closedAt === undefined) return false;
+    // Decided before looking: a query right after closing can miss a record that was stored in the same instant.
+    const settled = now - closedAt >= this.#settleMilliseconds;
+    let start: Record<string, unknown> | undefined;
+    do {
+      const page = await this.#keys(app, start);
+      if (!page) return false;
       const keys = page.Items ?? [];
       let finished = true;
       for (let i = 0; i < keys.length; i += ERASED_AT_ONCE) {
@@ -394,6 +426,6 @@ export class Data {
       if (!finished) return false;
       start = page.LastEvaluatedKey;
     } while (start);
-    return true;
+    return settled;
   }
 }

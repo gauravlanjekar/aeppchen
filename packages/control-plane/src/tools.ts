@@ -217,7 +217,7 @@ function buildServer(apps: Apps, user: User, viewUrl: (app: string) => string, p
   server.registerTool("set_online", {
     description:
       "Take an app offline (online: false), so that nobody can open it, or bring it back (online: true). Its files are kept. " +
-      "Bringing back an app that was deleted less than 30 days ago also cancels the deletion.",
+      `Bringing back an app that was deleted less than ${UNDO_DAYS} days ago also cancels the deletion.`,
     inputSchema: z.object({ app, online: z.boolean() }),
   }, ({ app, online }) => change(async () => reply(describe(online ? await apps.bringOnline(user, app) : await apps.takeOffline(user, app)))));
 

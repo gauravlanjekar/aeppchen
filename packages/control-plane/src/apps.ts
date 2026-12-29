@@ -21,8 +21,11 @@ export type App = {
   offline?: { by: "owner" | "admin"; at: string };
   /** When the files are erased. Until then the app is only offline and can be brought back. */
   deleteAfter?: string;
-  /** Set for good. The record stays, so that the name is never used again. */
-  deleted?: { at: string; erased: boolean };
+  /**
+   * Set for good. The record stays, so that the name is never used again. `at` is when erasing began, and `erasedAt`
+   * when it was done, which apps erased by earlier versions do not have.
+   */
+  deleted?: { at: string; erased: boolean; erasedAt?: string };
   /** Versions being erased. They can no longer go live, and an interrupted erasure continues later. */
   erasing?: string[];
   live?: string; epoch: number; rev: number; createdAt: string; updatedAt: string;
@@ -45,6 +48,14 @@ export interface Edge {
   all(): Promise<Map<string, string>>;
 }
 
+export interface AppData {
+  /**
+   * Removes the app's shared data. False means: call it again later, because time ran out at `until` (milliseconds) or
+   * it cannot yet be sure to have found everything.
+   */
+  erase(app: string, until: number): Promise<boolean>;
+}
+
 /** A refusal that is safe and useful to show to the user. Anything else is a fault. */
 export class Refused extends Error {}
 /** The owner has to confirm on a page of Aeppchen, where an assistant cannot do it for them. */
@@ -65,7 +76,19 @@ export const LIMITS = { versionMegabytes: 25, versionsPerApp: 20, draftDays: 7, 
 export type Limits = typeof LIMITS;
 /** After this, an unused invitation no longer works: the company may have given the name to someone else. */
 const INVITATION_DAYS = 30;
-export const UNDO_DAYS = 30;
+export const UNDO_DAYS = 23;
+/**
+ * `app`: how long one app's shared data may take, so that a large app does not hold up the others. `run`: after this long
+ * a run begins nothing new, which keeps it well within the Lambda's 60 seconds. The rest waits for the next run.
+ */
+const ERASE_MILLISECONDS = { app: 10_000, run: 30_000 };
+/**
+ * A failure to erase data is left to the next run. From this long after erasing began (`deleted.at`, not the day the
+ * owner deleted the app), a failure fails the run, which is reported.
+ */
+const ERASE_FAILURE_GRACE_MILLISECONDS = 3600_000;
+/** An app that is still not erased this long after erasing began fails the run, also without any error. */
+const ERASE_OVERDUE_MILLISECONDS = 24 * 3600_000;
 
 const key = (name: string, sk: string) => ({ pk: `APP#${name}`, sk });
 export const fileKey = (name: string, version: string, path = "") => `apps/${name}/${version}/${path}`;
@@ -73,6 +96,13 @@ const edgeValue = (app: App) => `${app.live ?? "none"} ${app.epoch}`;
 const isErasing = (app: App, version: string) => Boolean(app.erasing?.includes(version));
 const timestamp = () => new Date().toISOString();
 const eraseDate = () => new Date(Date.now() + UNDO_DAYS * 24 * 3600_000).toISOString();
+/**
+ * Since when an app has been due or being erased. One with only versions to erase has no such date and counts from its
+ * last change: it goes behind all that was due before that, and ahead of all that becomes due later.
+ */
+const waitingSince = (app: App) => app.deleted?.at ?? app.deleteAfter ?? app.updatedAt;
+const isOverdue = (app: App) =>
+  !app.deleted?.erased && Boolean(app.deleted || app.deleteAfter) && Date.now() - Date.parse(waitingSince(app)) >= ERASE_OVERDUE_MILLISECONDS;
 const newVersion = () => `${timestamp().replace(/\D/g, "").slice(0, 14)}-${randomBytes(3).toString("hex")}`;
 const conflict = "Someone else changed this app at the same time. Look at it again with get_app, then retry.";
 
@@ -89,13 +119,20 @@ export class Apps {
   readonly #files: Files;
   readonly #edge: Edge;
   readonly #limits: Limits;
+  readonly #data: AppData;
+  readonly #eraseMilliseconds: typeof ERASE_MILLISECONDS;
 
-  constructor(deps: { db: DynamoDBDocumentClient; table: string; files: Files; edge: Edge; limits?: Partial<Limits> }) {
+  constructor(deps: {
+    db: DynamoDBDocumentClient; table: string; files: Files; edge: Edge; data: AppData; limits?: Partial<Limits>;
+    eraseMilliseconds?: Partial<typeof ERASE_MILLISECONDS>;
+  }) {
     this.#db = deps.db;
     this.#table = deps.table;
     this.#files = deps.files;
     this.#edge = deps.edge;
     this.#limits = { ...LIMITS, ...deps.limits };
+    this.#data = deps.data;
+    this.#eraseMilliseconds = { ...ERASE_MILLISECONDS, ...deps.eraseMilliseconds };
   }
 
   // ---- Records ----
@@ -199,13 +236,18 @@ export class Apps {
   }
 
   /** Runs every few minutes, for changes that were saved but never reached the edge. Returns the apps it repaired. */
-  async repairEdge(): Promise<string[]> {
+  async repairEdge(runEnd = this.#runEnd()): Promise<string[]> {
     const [apps, stored] = await Promise.all([this.all(), this.#edge.all()]);
     // syncEdge reads the record again, so a change made meanwhile is never overwritten with this older list.
     const outdated = apps.filter((a) => (a.live || stored.has(a.name)) && stored.get(a.name) !== edgeValue(a)).map((a) => a.name);
-    for (const name of outdated) await this.#syncEdge(name);
-    if (outdated.length) console.log(JSON.stringify({ action: "repair_edge", apps: outdated }));
-    return outdated;
+    const repaired: string[] = [];
+    for (const name of outdated) {
+      if (Date.now() >= runEnd) break;
+      await this.#syncEdge(name);
+      repaired.push(name);
+    }
+    if (repaired.length) console.log(JSON.stringify({ action: "repair_edge", apps: repaired }));
+    return repaired;
   }
 
   /** Records a saved change and sends it to the edge. A failure there must be reported: visitors still get the old state. */
@@ -459,7 +501,7 @@ export class Apps {
     return this.#setOnline(user, await this.#ownedUnlessAdminActed(user, name), "owner");
   }
 
-  /** Offline at once, erased after 30 days. */
+  /** Offline at once, erased after `UNDO_DAYS` days. */
   async delete(user: User, name: string) {
     const app = await this.#ownedUnlessAdminActed(user, name);
     return app.deleteAfter ? app : this.#setOffline(user, app, "owner", eraseDate());
@@ -472,28 +514,93 @@ export class Apps {
     // Saved on the app's own record, so it cannot overlap with making that version live.
     await this.#saveApp({ ...app, erasing: [...(app.erasing ?? []), version] });
     await this.#event(user, name, "erase_version", { version });
-    await this.#continueErasing(name);
+    // The owner asked for it and waits for the answer, so no time limit cuts it short.
+    await this.#continueErasing(name, Infinity);
+    if ((await this.#get<Version>(name, `VERSION#${version}`))?.status !== "erased") {
+      throw new Refused("That version is not erased yet. It can no longer go live, and erasing it continues within about 5 minutes.");
+    }
   }
 
-  async #eraseFiles(name: string, version: string) {
-    const record = await this.#get<Version>(name, `VERSION#${version}`);
-    await this.#files.erase(fileKey(name, version));
-    await this.#files.erase(`exports/${name}/`); // a recent export may contain it
-    // The names of files can say a lot too.
-    if (record && record.status !== "erased") await this.#save(name, `VERSION#${version}`, { ...record, status: "erased", files: [] });
+  #runEnd() {
+    return Date.now() + this.#eraseMilliseconds.run;
+  }
+
+  /** Saves that a version's files are gone. False if it is not saved as erased, because something else changed it first. */
+  async #markVersionErased(name: string, record: Version): Promise<boolean> {
+    const sk = `VERSION#${record.version}`;
+    try {
+      // The names of files can say a lot too.
+      await this.#save(name, sk, { ...record, status: "erased", files: [] });
+      return true;
+    } catch (err) {
+      if (!(err instanceof Refused)) throw err;
+      return (await this.#get<Version>(name, sk))?.status === "erased";
+    }
+  }
+
+  /**
+   * Erases the `listed` versions, or all of a deleted app, whose files are gone already. Those saved as erased are not
+   * touched again, so that every run gets further. True if all are now saved as erased, false also when time ran out.
+   */
+  async #eraseVersions(name: string, runEnd: number, listed?: string[]): Promise<boolean> {
+    const records = new Map((await this.#records<Version>(name, "VERSION#")).map((r) => [r.version, r]));
+    let all = true;
+    for (const version of listed ?? records.keys()) {
+      const record = records.get(version);
+      if (record?.status === "erased") continue;
+      if (Date.now() >= runEnd) return false;
+      if (listed) {
+        await this.#files.erase(fileKey(name, version));
+        await this.#files.erase(`exports/${name}/`); // a recent export may contain it
+      }
+      if (record) all = (await this.#markVersionErased(name, record)) && all;
+    }
+    return all;
+  }
+
+  /** True once all shared data of a deleted app is certainly gone. */
+  async #eraseData({ name, deleted }: App, runEnd: number): Promise<boolean> {
+    try {
+      return await this.#data.erase(name, Math.min(Date.now() + this.#eraseMilliseconds.app, runEnd));
+    } catch (err) {
+      // Only the error's name: messages about data can quote it.
+      const error = (err as Error).name;
+      if (Date.now() - Date.parse(deleted!.at) >= ERASE_FAILURE_GRACE_MILLISECONDS) {
+        throw new Error(`Erasing the shared data of ${name} keeps failing (${error}).`);
+      }
+      console.warn(JSON.stringify({ action: "erase_data_postponed", app: name, error }));
+      return false;
+    }
+  }
+
+  async #markErased(app: App) {
+    try {
+      await this.#saveApp({ ...app, erasing: undefined, deleted: { ...app.deleted!, erased: true, erasedAt: timestamp() } });
+    } catch (err) {
+      // Another run erased the same app meanwhile and saved first. If it was something else, the next run tries again.
+      if (!(err instanceof Refused)) throw err;
+    }
+  }
+
+  async #checkOverdue(app: App) {
+    if (!isOverdue(app)) return;
+    // Read again: this run may just have begun or finished it, or the owner may have brought it back.
+    if (isOverdue((await this.#get<App>(app.name, "META"))!)) throw new Error(`${app.name} is still not erased a day after erasing was due.`);
   }
 
   /** Can be repeated after a failure, and does nothing when there is nothing left to erase. */
-  async #continueErasing(name: string): Promise<void> {
+  async #continueErasing(name: string, runEnd = this.#runEnd()): Promise<void> {
     const app = (await this.#get<App>(name, "META"))!;
     if (app.deleted && !app.deleted.erased) {
       await this.#files.erase(`apps/${name}/`);
       await this.#files.erase(`exports/${name}/`);
-      for (const { version } of await this.#records<Version>(name, "VERSION#")) await this.#eraseFiles(name, version);
-      await this.#saveApp({ ...app, erasing: undefined, deleted: { ...app.deleted, erased: true } });
+      // The shared data first: its time is limited, and the records of many versions must not hold it up.
+      const dataErased = await this.#eraseData(app, runEnd);
+      const versionsErased = await this.#eraseVersions(name, runEnd);
+      if (dataErased && versionsErased) await this.#markErased(app);
     } else if (app.erasing?.length && !app.deleted) {
-      for (const version of app.erasing) await this.#eraseFiles(name, version);
-      await this.#saveApp({ ...app, erasing: undefined });
+      // While any is left, the whole list stays, and a later run goes on with it.
+      if (await this.#eraseVersions(name, runEnd, app.erasing)) await this.#saveApp({ ...app, erasing: undefined });
     }
   }
 
@@ -511,7 +618,7 @@ export class Apps {
     return found;
   }
 
-  async #deleteForGood(user: User | null, app: App): Promise<void> {
+  async #deleteForGood(user: User | null, app: App, runEnd?: number): Promise<void> {
     const at = timestamp();
     const saved = await this.#saveApp({
       ...app, live: undefined, audience: "private", people: [], offline: app.offline ?? { by: "admin", at }, deleteAfter: undefined,
@@ -519,23 +626,19 @@ export class Apps {
     });
     const event = this.#event(user ?? SYSTEM, app.name, "erase");
     // Erase even if the edge cannot be told yet: without the files there is nothing left to show.
-    const [told, erased] = await Promise.allSettled([this.#finish(saved, event), this.#continueErasing(app.name)]);
+    const [told, erased] = await Promise.allSettled([this.#finish(saved, event), this.#continueErasing(app.name, runEnd)]);
     if (erased.status === "rejected") throw erased.reason;
     if (told.status === "rejected") throw told.reason;
   }
 
   /** Runs every few minutes: erases what is due, and continues what was interrupted. */
-  async cleanUp(): Promise<void> {
+  async cleanUp(runEnd = this.#runEnd()): Promise<void> {
     let failed: unknown;
-    for (const app of await this.all()) {
+    const oldestFirst = (await this.all()).sort((a, b) => waitingSince(a).localeCompare(waitingSince(b)));
+    for (const app of oldestFirst) {
       try {
-        if (!app.deleted && app.deleteAfter && Date.parse(app.deleteAfter) <= Date.now()) {
-          // Read it again: the list can be a little old, and the owner may just have brought it back.
-          const current = await this.#get<App>(app.name, "META");
-          if (current?.rev === app.rev) await this.#deleteForGood(null, current);
-        } else if (app.erasing?.length || (app.deleted && !app.deleted.erased)) {
-          await this.#continueErasing(app.name);
-        }
+        if (Date.now() < runEnd) await this.#cleanUpApp(app, runEnd);
+        await this.#checkOverdue(app);
       } catch (err) {
         console.error(app.name, err);
         failed = err;
@@ -544,18 +647,33 @@ export class Apps {
     if (failed) throw failed;
   }
 
+  async #cleanUpApp(app: App, runEnd: number) {
+    if (!app.deleted && app.deleteAfter && Date.parse(app.deleteAfter) <= Date.now()) {
+      // Read it again: the list can be a little old, and the owner may just have brought it back.
+      const current = await this.#get<App>(app.name, "META");
+      if (current?.rev === app.rev) await this.#deleteForGood(null, current, runEnd);
+    } else if (app.erasing?.length || (app.deleted && !app.deleted.erased)) {
+      await this.#continueErasing(app.name, runEnd);
+    }
+  }
+
   /** The scheduled run, every 5 minutes. One part failing does not stop the others. */
   async cleanUpAll(time: Date): Promise<void> {
     const daily = isDailyRun(time);
-    const results = await Promise.allSettled([this.repairEdge(), this.cleanUp().then(() => (daily ? this.tidy() : undefined))]);
+    const runEnd = this.#runEnd();
+    const results = await Promise.allSettled([
+      this.repairEdge(runEnd),
+      this.cleanUp(runEnd).finally(() => (daily ? this.tidy(runEnd) : undefined)),
+    ]);
     for (const r of results) if (r.status === "rejected") throw r.reason;
   }
 
   /** Runs once a day: erases drafts nobody finished, and the oldest versions of apps that have many. */
-  async tidy(): Promise<void> {
+  async tidy(runEnd = this.#runEnd()): Promise<void> {
     const draftsBefore = new Date(Date.now() - this.#limits.draftDays * 24 * 3600_000).toISOString();
     let failed: unknown;
     for (const { name } of await this.all()) {
+      if (Date.now() >= runEnd) break; // tomorrow is soon enough
       try {
         const app = await this.#get<App>(name, "META");
         if (!app || app.deleted || app.deleteAfter) continue; // erased as a whole
@@ -567,7 +685,7 @@ export class Apps {
         // The same way as eraseVersion. If the app changed meanwhile this is refused, and tomorrow is soon enough.
         await this.#saveApp({ ...app, erasing: [...(app.erasing ?? []), ...erasing] });
         await this.#event(SYSTEM, name, "tidy", { versions: erasing });
-        await this.#continueErasing(name);
+        await this.#continueErasing(name, runEnd);
       } catch (err) {
         if (err instanceof Refused) continue;
         console.error(name, err);

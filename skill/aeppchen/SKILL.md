@@ -89,7 +89,7 @@ Always start from what is live. Local copies may be out of date, for example aft
 ## Taking offline and deleting
 
 - `set_online` takes an app offline or brings it back. When unsure, suggest this instead of deleting.
-- `delete_app` can be undone for 30 days with `set_online`. `erase_version` cannot be undone. Ask before using either.
+- `delete_app` can be undone for 23 days with `set_online`. `erase_version` cannot be undone. Ask before using either.
 - If an admin took the app offline, tell the user to contact them. You cannot change it.
 
 ## Converting a Claude artifact

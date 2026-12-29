@@ -129,7 +129,13 @@ export async function start(limits: Partial<Limits> = {}) {
     async update(app, read) { kv.set(`app:${app}`, await read()); },
     async all() { return new Map([...kv].filter(([k]) => k.startsWith("app:")).map(([k, v]) => [k.slice(4), v])); },
   };
-  const apps = new Apps({ db, table: "aeppchen", files, edge, limits: { appsPerPerson: 1000, changesPerHour: 1000, ...limits } });
+  // Nothing writes in the same instant as these tests erase, so erasing need not wait. Tests of the wait make their own.
+  const appsDeps = {
+    db, table: "aeppchen", files, edge, data: new Data({ db, table: DATA_TABLE, settleMilliseconds: 0 }),
+    limits: { appsPerPerson: 1000, changesPerHour: 1000, ...limits },
+  };
+  const apps = new Apps(appsDeps);
+  const appsWith = (changes: Partial<ConstructorParameters<typeof Apps>[0]>) => new Apps({ ...appsDeps, ...changes });
 
   const idp = await startIdp({ clientId: "client", clientSecret: "idp-secret" });
   const oidc = oidcClient({ issuer: idp.issuer, clientId: "client", getClientSecret: async () => "idp-secret" });
@@ -206,5 +212,5 @@ export async function start(limits: Partial<Limits> = {}) {
     return { api, request };
   };
 
-  return { base, dynamoUrl, db, dataHooks, dataSite, apps, kv, objects, edge, files, idp, view, stop };
+  return { base, dynamoUrl, db, dataHooks, dataSite, apps, appsWith, kv, objects, edge, files, idp, view, stop };
 }

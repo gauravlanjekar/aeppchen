@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { after, afterEach, before, describe, test } from "node:test";
+import { after, afterEach, before, describe, mock, test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { TransactionConflictException } from "@aws-sdk/client-dynamodb";
 import { DeleteCommand, GetCommand, PutCommand, QueryCommand, TransactWriteCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
@@ -14,7 +14,8 @@ afterEach(() => { env.dataHooks.before = undefined; });
 
 const ada = { sub: "oid-ada", email: "ada@example.com" };
 const bob = { sub: "oid-bob", email: "bob@example.com" };
-const store = (limits: Partial<DataLimits> = {}) => new Data({ db: env.db, table: DATA_TABLE, limits });
+/** Erasing does not wait here, except in the test of the wait. */
+const store = (limits: Partial<DataLimits> = {}) => new Data({ db: env.db, table: DATA_TABLE, limits, settleMilliseconds: 0 });
 const access = (signal = new AbortController().signal, check = async () => {}): Access => ({ signal, check });
 let apps = 0;
 const newApp = () => `app-${++apps}`;
@@ -601,7 +602,95 @@ describe("erasing", () => {
     for (let i = 0; i < records; i++) await create(data, app);
     return app;
   };
-  const onlyClosed = async (app: string) => assert.deepEqual(await itemsOf(app), [{ pk: `APP#${app}`, sk: "STATS", closed: true }]);
+  const onlyClosed = async (app: string) => {
+    const items = await itemsOf(app);
+    assert.deepEqual(items, [{ pk: `APP#${app}`, sk: "STATS", closed: items[0]?.closed }]);
+    assert.equal(typeof items[0]!.closed, "number");
+  };
+
+  test("T-008 #7: erasing is done only 10 seconds after closing, so that a write of that instant is still found", async () => {
+    const data = new Data({ db: env.db, table: DATA_TABLE }), app = await filled(data, 2);
+    const closedAt = Date.now();
+    mock.timers.enable({ apis: ["Date"], now: closedAt });
+    try {
+      assert.equal(await data.erase(app, later()), false);
+      await onlyClosed(app);
+      // As if a write under way at closing had become visible only now.
+      await env.db.send(new PutCommand({ TableName: DATA_TABLE, Item: { pk: `APP#${app}`, sk: `REC#tasks#${randomUUID()}` } }));
+      mock.timers.setTime(closedAt + 9_999);
+      assert.equal(await data.erase(app, later()), false, "the first closing counts, not the latest");
+      mock.timers.setTime(closedAt + 10_000);
+      assert.equal(await data.erase(app, later()), true);
+    } finally {
+      mock.timers.reset();
+    }
+    await onlyClosed(app);
+    assert.equal((await itemsOf(app))[0]!.closed, closedAt);
+  });
+
+  test("T-008 #7: whether the 10 seconds are over is decided before looking for records", async () => {
+    const data = new Data({ db: env.db, table: DATA_TABLE }), app = await filled(data, 1);
+    const closedAt = Date.now();
+    mock.timers.enable({ apis: ["Date"], now: closedAt });
+    try {
+      assert.equal(await data.erase(app, later()), false);
+      mock.timers.setTime(closedAt + 9_999);
+      // The time runs out while looking: this look may still have missed a record.
+      env.dataHooks.before = (command) => { if (command instanceof QueryCommand) mock.timers.setTime(closedAt + 10_000); };
+      assert.equal(await data.erase(app, later()), false);
+      env.dataHooks.before = undefined;
+      assert.equal(await data.erase(app, later()), true);
+    } finally {
+      mock.timers.reset();
+    }
+  });
+
+  test("T-008 #7: closing twice keeps the first time, and asks for nothing but what was set", async () => {
+    const data = store(), app = await filled(data, 1);
+    const returned: string[] = [];
+    env.dataHooks.before = (command) => { if (command instanceof UpdateCommand) returned.push(command.input.ReturnValues!); };
+
+    assert.equal(await data.erase(app, later()), true);
+    const first = (await itemsOf(app))[0]!.closed;
+    await sleep(5);
+    assert.equal(await data.erase(app, later()), true);
+
+    assert.equal((await itemsOf(app))[0]!.closed, first);
+    assert.deepEqual(returned, ["UPDATED_NEW", "UPDATED_NEW"]);
+  });
+
+  test("T-008 #7: a closing that returns no time is an error", async () => {
+    const data = new Data({ db: { send: async () => ({}) } as unknown as typeof env.db, table: DATA_TABLE });
+
+    await assert.rejects(data.erase("any", later()), /returned no time/);
+  });
+
+  test("T-008 #7: the call that closes never finishes, however slow the closing is", async () => {
+    const data = new Data({ db: env.db, table: DATA_TABLE }), app = await filled(data, 1);
+    mock.timers.enable({ apis: ["Date"], now: Date.now() });
+    try {
+      env.dataHooks.before = (command) => { if (command instanceof UpdateCommand) mock.timers.tick(10_000); };
+      assert.equal(await data.erase(app, later()), false);
+      assert.equal(await data.erase(app, later()), true);
+    } finally {
+      mock.timers.reset();
+    }
+  });
+
+  test("T-008 #6: throttled erasing is not finished rather than failed, also when closing, looking and deleting", async () => {
+    const throttled = () => Object.assign(new Error("slow down"), { name: "ThrottlingException" });
+
+    for (const [kind, name] of [[UpdateCommand, "ProvisionedThroughputExceededException"], [QueryCommand, "ThrottlingException"], [DeleteCommand, "RequestLimitExceeded"]] as const) {
+      const data = store(), app = await filled(data, 2);
+      env.dataHooks.before = (command) => { if (command instanceof kind) throw Object.assign(throttled(), { name }); };
+
+      assert.equal(await data.erase(app, later()), false, kind.name);
+
+      env.dataHooks.before = undefined;
+      assert.equal(await data.erase(app, later()), true, kind.name);
+      await onlyClosed(app);
+    }
+  });
 
   test("T-002 #12: erasing removes every record of the app and no other, and can be repeated", async () => {
     const data = store(), app = await filled(data, 30);

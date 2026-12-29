@@ -7,7 +7,7 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { after, before, mock, test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
-import { GetCommand, PutCommand } from "@aws-sdk/lib-dynamodb";
+import { DeleteCommand, GetCommand, PutCommand, QueryCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { Client as ModernClient, StreamableHTTPClientTransport as ModernTransport } from "@modelcontextprotocol/client";
@@ -16,7 +16,7 @@ import { GRANT_SECONDS } from "../src/grants.ts";
 import { allowedRedirect } from "../src/http.ts";
 import { warnings } from "../src/tools.ts";
 import { readSession, seal, sha256, unseal, viewerToken } from "../src/tokens.ts";
-import { guide, SECRET, start, VIEWER_SECRET } from "./setup.ts";
+import { DATA_TABLE, guide, SECRET, start, VIEWER_SECRET } from "./setup.ts";
 
 const CALLBACK = "http://localhost:3118/callback";
 const page = "<!doctype html><h1>Première démo ✓</h1>";
@@ -462,7 +462,7 @@ test("admins can act on an app, but not by accident or on behalf of another site
   assert.ok([...env.objects.keys()].some((k) => k.startsWith("apps/managed/")));
   assert.equal((await act({ ticket: ticketIn(await load()), action: "delete-now", typed: "managed" })).status, 303);
   assert.ok(![...env.objects.keys()].some((k) => k.startsWith("apps/managed/")));
-  assert.match(await load(), /Erased on[\s\S]*ada@example\.com[\s\S]*Erased all files/);
+  assert.match(await load(), /Erased on[\s\S]*ada@example\.com[\s\S]*Started erasing it for good/);
 });
 
 test("only the owner's own click opens an app to the whole company", async () => {
@@ -680,7 +680,94 @@ test("Claude can take an app offline, bring it back and delete it", async () => 
   assert.equal((await openAs("by-claude", "olivia")).status, 302);
   const deleted = await olivia.call("delete_app", { app: "by-claude" });
   assert.equal(deleted.status, "deleted");
-  assert.ok(Date.parse(deleted.files_erased_after) > Date.now() + 29 * 24 * 3600_000);
+  const days = (Date.parse(deleted.files_erased_after) - Date.now()) / (24 * 3600_000);
+  assert.ok(days > 22.9 && days <= 23, String(days));
+});
+
+/** A signed-in admin looking at one app, and pressing its buttons. */
+const adminOn = (app: string) => {
+  const cookie = `__Host-admin=${seal(SECRET, "admin", { sub: "oid-ada", email: "ada@example.com", guest: false }, 600)}`;
+  const load = async () => (await get(`${env.base}/admin/app?name=${app}`, cookie)).text();
+  const act = async (fields: Record<string, string>) => {
+    const ticket = (await load()).match(/name="ticket" value="([^"]+)"/)![1]!;
+    return fetch(`${env.base}/admin/app`, { method: "POST", body: new URLSearchParams({ ticket, ...fields }), headers: { cookie }, redirect: "manual" });
+  };
+  return { load, act };
+};
+
+/** Creates a record the way the app's own page would. */
+const putRecord = (app: string, session: string) => {
+  const body = JSON.stringify({ rev: 0, data: { n: 1 } });
+  return env.dataSite().request(app, `${DATA}/${randomUUID()}`, {
+    method: "PUT", body, cookie: session,
+    headers: { "sec-fetch-site": "same-origin", origin: `https://${app}.apps.test`, "content-type": "application/json", "x-amz-content-sha256": sha256(body) },
+  });
+};
+
+test("T-008 #6: when erasing the data fails, the admin sees 'Being erased' and no error, and the next run finishes", async (t) => {
+  t.mock.method(console, "warn", () => {});
+  await olivia.call("deploy", { app: "erase-later", files: index() });
+  assert.equal((await putRecord("erase-later", await sessionFor("erase-later", "olivia"))).status, 201);
+  const admin = adminOn("erase-later");
+  env.dataHooks.before = (command) => { if (command instanceof DeleteCommand) throw new Error("unavailable"); };
+  try {
+    assert.equal((await admin.act({ action: "delete-now", typed: "erase-later" })).status, 303);
+    const page = await admin.load();
+    assert.match(page, /Being erased/);
+    assert.doesNotMatch(page, /Erased on/);
+  } finally {
+    env.dataHooks.before = undefined;
+  }
+
+  await env.apps.cleanUp();
+
+  assert.match(await admin.load(), /Erased on/);
+});
+
+test("T-008 #6: the admin sees the day erasing was done, or the day it began for apps erased before", async () => {
+  await olivia.call("deploy", { app: "erased-dates", files: index() });
+  const admin = adminOn("erased-dates");
+  await admin.act({ action: "delete-now", typed: "erased-dates" });
+  const setDeleted = (deleted: object) => env.db.send(new UpdateCommand({
+    TableName: "aeppchen", Key: { pk: "APP#erased-dates", sk: "META" }, UpdateExpression: "SET deleted = :deleted", ExpressionAttributeValues: { ":deleted": deleted },
+  }));
+  const began = { at: "2020-01-01T00:00:00.000Z", erased: true };
+
+  await setDeleted({ ...began, erasedAt: "2020-02-02T00:00:00.000Z" });
+  assert.match(await admin.load(), /Erased on 2020-02-02/);
+  await setDeleted(began);
+
+  assert.match(await admin.load(), /Erased on 2020-01-01/);
+});
+
+test("T-008 #7: a session from before the deletion cannot write, neither before nor after erasing", async () => {
+  await olivia.call("deploy", { app: "gone-data", files: index() });
+  const session = await sessionFor("gone-data", "olivia");
+  assert.equal((await putRecord("gone-data", session)).status, 201, "the control case");
+
+  await olivia.call("delete_app", { app: "gone-data" });
+  assert.equal((await putRecord("gone-data", session)).status, 401);
+  assert.equal((await adminOn("gone-data").act({ action: "delete-now", typed: "gone-data" })).status, 303);
+  assert.equal((await putRecord("gone-data", session)).status, 401);
+
+  const { Items } = await env.db.send(new QueryCommand({
+    TableName: DATA_TABLE, KeyConditionExpression: "pk = :pk", ExpressionAttributeValues: { ":pk": "APP#gone-data" },
+  }));
+  assert.deepEqual(Items!.map((item) => item.sk), ["STATS"]);
+});
+
+test("T-008 #8: no text about deleting apps still says 30 days", async () => {
+  await olivia.call("deploy", { app: "texts", files: index() });
+  const { tools } = await olivia.client.listTools();
+  const described = (name: string) => tools.find((tool) => tool.name === name)!.description!;
+  const texts = {
+    delete_app: described("delete_app"), set_online: described("set_online"),
+    skill: guide.skill.split("\n").find((line) => line.includes("`delete_app`"))!, admin: await adminOn("texts").load(),
+  };
+  for (const [where, value] of Object.entries(texts)) {
+    assert.match(value, /23 days/, where);
+    assert.doesNotMatch(value, /30 days/, where);
+  }
 });
 
 const text = async (res: Response) => ({ status: res.status, body: await res.text() });
@@ -1095,7 +1182,7 @@ test("the built bundle makes its own secret and answers Lambda events", async ()
   }).listen(0);
   after(() => { ssm.close(); ssm.closeAllConnections(); });
   Object.assign(process.env, {
-    AWS_REGION: "eu-central-1", TABLE: "t", BUCKET: "b", KVS_ARN: "k", APPS_DOMAIN: "apps.test", SECRETS_PREFIX: "/aeppchen",
+    AWS_REGION: "eu-central-1", TABLE: "t", DATA_TABLE: "d", BUCKET: "b", KVS_ARN: "k", APPS_DOMAIN: "apps.test", SECRETS_PREFIX: "/aeppchen",
     KMS_KEY: "key", OIDC_ISSUER: env.idp.issuer, OIDC_CLIENT_ID: "client", AWS_ENDPOINT_URL_SSM: `http://localhost:${(ssm.address() as any).port}`,
     AWS_ACCESS_KEY_ID: "x", AWS_SECRET_ACCESS_KEY: "y",
   });

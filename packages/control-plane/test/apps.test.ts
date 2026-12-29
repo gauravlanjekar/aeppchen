@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
 import { contentType } from "../src/aws.ts";
-import { after, before, mock, test } from "node:test";
-import { GetCommand } from "@aws-sdk/lib-dynamodb";
+import { after, afterEach, before, mock, test } from "node:test";
+import { randomUUID } from "node:crypto";
+import { setTimeout as sleep } from "node:timers/promises";
+import { DeleteCommand, GetCommand, PutCommand, QueryCommand, TransactWriteCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
 import { dataWriters, fileKey, type FileInput, type User } from "../src/apps.ts";
+import { Data } from "../src/data.ts";
 import { sha256 } from "../src/tokens.ts";
-import { start } from "./setup.ts";
+import { DATA_TABLE, start } from "./setup.ts";
 
 const olivia: User = { sub: "oid-olivia", email: "olivia@example.com", guest: false };
 const asha: User = { sub: "oid-asha", email: "asha@example.com", guest: false };
@@ -15,6 +18,7 @@ const index = (text = "hello") => [file("index.html", text)];
 let env: Awaited<ReturnType<typeof start>>;
 before(async () => { env = await start(); });
 after(() => env.stop());
+afterEach(() => { env.dataHooks.before = undefined; });
 
 test("deploy reports what is live, and changes must start from it", async () => {
   const one = await env.apps.deploy(olivia, "sales", index("one"));
@@ -129,21 +133,21 @@ const inDays = async (days: number, work: () => Promise<void>) => {
   try { await work(); } finally { mock.timers.reset(); }
 };
 
-test("a deleted app can be brought back for 30 days and is then erased for good", async () => {
+test("a deleted app can be brought back for 23 days and is then erased for good", async () => {
   await env.apps.deploy(olivia, "leaving", index());
   await env.apps.deploy(olivia, "leaving-2", index()); // must survive: its name starts the same
   await env.apps.delete(olivia, "leaving");
   await assert.rejects(env.apps.open(olivia, "leaving"), /taken offline by its owner/);
   await assert.rejects(env.apps.deploy(olivia, "leaving", index("x")), /Bring it back online first/);
 
-  await inDays(29, () => env.apps.cleanUp());
+  await inDays(22, () => env.apps.cleanUp());
   assert.equal(stored("leaving"), 1);
   await env.apps.bringOnline(olivia, "leaving");
-  await inDays(31, () => env.apps.cleanUp());
+  await inDays(24, () => env.apps.cleanUp());
   assert.ok(await env.apps.open(olivia, "leaving"), "bringing it back cancelled the deletion");
 
   await env.apps.delete(olivia, "leaving");
-  await inDays(31, () => env.apps.cleanUp());
+  await inDays(24, () => env.apps.cleanUp());
   assert.deepEqual([stored("leaving"), stored("leaving-2")], [0, 1]);
   assert.equal(await env.apps.open(olivia, "leaving"), null);
   assert.ok(!(await env.apps.list(olivia)).some((a) => a.name === "leaving"));
@@ -285,4 +289,458 @@ test("reserved and malformed names are refused", async () => {
 test("files with an unknown ending are plain downloads", () => {
   for (const path of ["a.constructor", "b.exe", "c"]) assert.equal(contentType(path), "application/octet-stream");
   assert.equal(contentType("INDEX.HTML"), "text/html; charset=utf-8");
+});
+
+// ---- Shared data of deleted apps ----
+
+/** Waits the full time after closing, unlike the one behind `env.apps`. */
+const waitingData = () => new Data({ db: env.db, table: DATA_TABLE });
+const addRecord = (app: string) => waitingData().save(app, "tasks", randomUUID(), { rev: 0, data: { n: 1 } }, olivia,
+  { signal: new AbortController().signal, check: async () => {} });
+const withRecords = async (name: string, records = 2) => {
+  await env.apps.deploy(olivia, name, index());
+  for (let i = 0; i < records; i++) await addRecord(name);
+  return name;
+};
+const recordsOf = async (name: string) => (await env.db.send(new QueryCommand({
+  TableName: DATA_TABLE, KeyConditionExpression: "pk = :pk AND begins_with(sk, :r)", ExpressionAttributeValues: { ":pk": `APP#${name}`, ":r": "REC#" },
+}))).Items!.length;
+const erasedMark = async (name: string) => (await env.apps.adminDetails(name))!.app.deleted?.erased;
+const setEraseDate = (name: string, time: number) => env.db.send(new UpdateCommand({
+  TableName: "aeppchen", Key: { pk: `APP#${name}`, sk: "META" },
+  UpdateExpression: "SET deleteAfter = :time", ExpressionAttributeValues: { ":time": new Date(time).toISOString() },
+}));
+/** Deleted, and due without waiting. */
+const deletedAndDue = async (name: string) => {
+  await env.apps.delete(olivia, name);
+  await setEraseDate(name, Date.now());
+};
+const deleteNow = async (apps: typeof env.apps, name: string) => apps.adminDeleteNow(ada, name, await revOf(name));
+const failDeletesOf = (name: string) => {
+  env.dataHooks.before = (command) => {
+    if (command instanceof DeleteCommand && command.input.Key!.pk === `APP#${name}`) throw Object.assign(new Error("secret text"), { name: "Unavailable" });
+  };
+};
+const slowDeletes = () => { env.dataHooks.before = async (command) => { if (command instanceof DeleteCommand) await sleep(600); }; };
+const both = <T>(names: string[], read: (name: string) => Promise<T>) => Promise.all(names.map(read));
+
+test("T-008 #5: a deleted app comes back with its data until day 23, and after that only its records are gone", async () => {
+  const name = await withRecords("data-undo");
+  const other = await withRecords("data-undo-2");
+  await env.apps.delete(olivia, name);
+  await inDays(22.9, () => env.apps.cleanUp());
+  await env.apps.bringOnline(olivia, name);
+  assert.equal(await recordsOf(name), 2);
+  await addRecord(name); // the data was not closed
+
+  await env.apps.delete(olivia, name);
+  await inDays(23.1, () => env.apps.cleanUp());
+
+  assert.deepEqual([await recordsOf(name), await recordsOf(other), await erasedMark(name)], [0, 2, true]);
+});
+
+test("T-008 #6: 'Delete now' erases the data at once, and marks the app erased only when that is certain", async () => {
+  const name = await withRecords("data-now");
+  const apps = env.appsWith({ data: waitingData() });
+
+  await deleteNow(apps, name);
+
+  assert.deepEqual([await recordsOf(name), await erasedMark(name)], [0, false]);
+  await inDays(1 / 24 / 60, () => apps.cleanUp());
+  assert.equal(await erasedMark(name), true);
+});
+
+test("T-008 #6: a failing erase leaves the app unmarked without an error, others go on, and the next run finishes it", async (t) => {
+  const warn = t.mock.method(console, "warn", () => {});
+  const error = t.mock.method(console, "error");
+  const name = await withRecords("data-fails");
+  const other = await withRecords("data-goes-on");
+  failDeletesOf(name);
+
+  await deleteNow(env.apps, name);
+  await deletedAndDue(other);
+  await env.apps.cleanUp();
+
+  assert.deepEqual(await both([name, other], recordsOf), [2, 0]);
+  assert.deepEqual(await both([name, other], erasedMark), [false, true]);
+  assert.equal(error.mock.callCount(), 0);
+  const logged = String(warn.mock.calls[0]!.arguments[0]);
+  assert.match(logged, /"app":"data-fails","error":"Unavailable"/);
+  assert.doesNotMatch(logged, /secret text|ALERT/);
+
+  env.dataHooks.before = undefined;
+  await env.apps.cleanUp();
+  assert.deepEqual([await recordsOf(name), await erasedMark(name)], [0, true]);
+});
+
+test("T-008 #6: erasing that still fails an hour later fails the run, after the other apps", async (t) => {
+  t.mock.method(console, "warn", () => {});
+  const error = t.mock.method(console, "error", () => {});
+  const name = await withRecords("data-stuck");
+  const other = await withRecords("data-unstuck");
+  failDeletesOf(name);
+  await deleteNow(env.apps, name);
+  await deletedAndDue(other);
+
+  await inDays(2 / 24, () => assert.rejects(env.apps.cleanUp(), /shared data of data-stuck keeps failing \(Unavailable\)/));
+
+  assert.equal(await erasedMark(other), true);
+  assert.equal(error.mock.callCount(), 1);
+  env.dataHooks.before = undefined;
+  await env.apps.cleanUp();
+  assert.equal(await erasedMark(name), true);
+});
+
+test("T-008 #6: a large app is erased over several runs, and others that are due are erased in the meantime", async () => {
+  const names = [await withRecords("data-large-1", 30), await withRecords("data-large-2", 30)];
+  for (const name of names) await deletedAndDue(name);
+  const apps = env.appsWith({ eraseMilliseconds: { app: 500 } });
+  slowDeletes();
+
+  await apps.cleanUp();
+
+  assert.deepEqual(await both(names, recordsOf), [5, 5], "one batch of 25 each");
+  assert.deepEqual(await both(names, erasedMark), [false, false]);
+  env.dataHooks.before = undefined;
+  await apps.cleanUp();
+  assert.deepEqual(await both(names, recordsOf), [0, 0]);
+  assert.deepEqual(await both(names, erasedMark), [true, true]);
+});
+
+test("T-008 #6: a run stops erasing data when its own time is up, and a later run finishes", async () => {
+  const names = [await withRecords("data-run-1", 30), await withRecords("data-run-2", 30)];
+  for (const name of names) await deletedAndDue(name);
+  const apps = env.appsWith({ eraseMilliseconds: { run: 500 } });
+  slowDeletes();
+
+  await apps.cleanUp();
+
+  assert.deepEqual((await both(names, recordsOf)).sort((a, b) => a - b), [5, 30]);
+  env.dataHooks.before = undefined;
+  await apps.cleanUp();
+  assert.deepEqual(await both(names, recordsOf), [0, 0]);
+});
+
+test("T-008 #6: one app gets 10 seconds and one run 30", async () => {
+  const given: number[] = [];
+  const apps = env.appsWith({ data: { async erase(_app, until) { given.push(until - Date.now()); mock.timers.tick(9_000); return true; } } });
+  for (const name of ["time-1", "time-2", "time-3", "time-4"]) {
+    await env.apps.deploy(olivia, name, index());
+    await deletedAndDue(name);
+  }
+  mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  try {
+    await apps.cleanUp();
+  } finally {
+    mock.timers.reset();
+  }
+
+  assert.deepEqual(given, [10_000, 10_000, 10_000, 3_000]);
+  await env.apps.cleanUp(); // the last one's run ended before its versions were saved
+});
+
+test("T-008 #6: two runs finishing the same app at once both succeed", async () => {
+  const name = await withRecords("data-twice");
+  await deleteNow(env.appsWith({ data: { erase: async () => false } }), name);
+  let arrived = 0, release = () => {};
+  const together = new Promise<void>((resolve) => { release = resolve; });
+  const apps = env.appsWith({ data: { async erase() { if (++arrived === 2) release(); await together; return true; } } });
+
+  await Promise.all([apps.cleanUp(), apps.cleanUp()]);
+
+  assert.deepEqual([arrived, await erasedMark(name)], [2, true]);
+});
+
+test("T-008 #5: once erasing has begun, neither the owner nor an admin can bring the app back", async () => {
+  const name = await withRecords("data-begun");
+  await deleteNow(env.appsWith({ data: { erase: async () => false } }), name);
+  const rev = await revOf(name);
+
+  await assert.rejects(env.apps.bringOnline(olivia, name), /do not own an app/);
+  for (const act of ["adminBringOnline", "adminTakeOffline", "adminDelete", "adminDeleteNow"] as const) {
+    await assert.rejects(env.apps[act](ada, name, rev), /no app with that name/, act);
+  }
+
+  assert.equal(await revOf(name), rev);
+  await env.apps.cleanUp();
+  assert.deepEqual([await recordsOf(name), await erasedMark(name)], [0, true]);
+});
+
+test("T-008 #6: the time limits also hold for apps left over from an earlier run", async () => {
+  const given: number[] = [];
+  const apps = env.appsWith({ data: { async erase(_app, until) { given.push(until - Date.now()); mock.timers.tick(9_000); return false; } } });
+  for (const name of ["rest-1", "rest-2", "rest-3", "rest-4"]) {
+    await env.apps.deploy(olivia, name, index());
+    await deletedAndDue(name);
+  }
+  mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  try {
+    await apps.cleanUp();
+    given.length = 0;
+    await apps.cleanUp();
+  } finally {
+    mock.timers.reset();
+  }
+
+  assert.deepEqual(given, [10_000, 10_000, 10_000, 3_000]);
+  await env.apps.cleanUp();
+});
+
+test("T-008 #6: the hour starts when erasing starts, not when the owner deleted the app", async (t) => {
+  t.mock.method(console, "warn", () => {});
+  const name = await withRecords("data-due-fails");
+  await env.apps.delete(olivia, name);
+  failDeletesOf(name);
+
+  await inDays(23.1, () => env.apps.cleanUp());
+
+  assert.equal(await erasedMark(name), false);
+  env.dataHooks.before = undefined;
+  await inDays(23.2, () => env.apps.cleanUp());
+  assert.equal(await erasedMark(name), true);
+});
+
+/** Drafts beside the live version, returned by name. */
+const withVersions = async (name: string, drafts: number) => {
+  await env.apps.deploy(olivia, name, index());
+  const versions: string[] = [];
+  for (let i = 0; i < drafts; i++) versions.push((await env.apps.addFiles(olivia, name, index(`draft ${i}`))).version);
+  return versions;
+};
+const statusesOf = async (name: string, versions: string[]) => {
+  const found = (await env.apps.details(olivia, name)).versions;
+  return versions.map((v) => found.find((f) => f.version === v)!.status);
+};
+const listForErasing = (name: string, versions: string[]) => env.db.send(new UpdateCommand({
+  TableName: "aeppchen", Key: { pk: `APP#${name}`, sk: "META" },
+  UpdateExpression: "SET erasing = :versions", ExpressionAttributeValues: { ":versions": versions },
+}));
+const pendingOf = async (name: string) => (await env.apps.adminDetails(name))!.app.erasing;
+/** Counts what is erased in S3, and lets each erasure take `milliseconds` of a mocked clock. */
+const countingFiles = (milliseconds = 0) => {
+  const erased: string[] = [];
+  const files = { ...env.files, async erase(prefix: string) { erased.push(prefix); if (milliseconds) mock.timers.tick(milliseconds); await env.files.erase(prefix); } };
+  return { erased, files };
+};
+const atFixedTime = async (work: () => Promise<void>) => {
+  mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  try { await work(); } finally { mock.timers.reset(); }
+};
+/** The database, with something happening just before a version is saved. */
+const beforeSavingVersions = (happens: (key: { pk: string; sk: string }) => unknown) => ({
+  send: async (command: any) => {
+    if (command instanceof PutCommand && String(command.input.Item!.sk).startsWith("VERSION#")) {
+      await happens({ pk: command.input.Item!.pk, sk: command.input.Item!.sk });
+    }
+    return env.db.send(command);
+  },
+}) as unknown as typeof env.db;
+
+test("T-008 #6: a version already erased is not erased in S3 again", async () => {
+  const versions = await withVersions("versions-done", 3);
+  await listForErasing("versions-done", versions.slice(0, 2));
+  await env.apps.cleanUp();
+  const { erased, files } = countingFiles();
+
+  await listForErasing("versions-done", versions);
+  await env.appsWith({ files }).cleanUp();
+
+  assert.deepEqual(erased, [fileKey("versions-done", versions[2]!), "exports/versions-done/"]);
+  assert.equal(await pendingOf("versions-done"), undefined);
+});
+
+test("T-008 #6: many versions take several runs, which each get further, and the others are erased too", async () => {
+  const versions = await withVersions("versions-many", 7);
+  await listForErasing("versions-many", versions);
+  const other = await withRecords("data-behind");
+  await deletedAndDue(other);
+  const { files } = countingFiles(1000);
+  const apps = env.appsWith({ files, eraseMilliseconds: { run: 5000 } });
+
+  await atFixedTime(async () => {
+    await apps.cleanUp();
+    const left = (await statusesOf("versions-many", versions)).filter((s) => s !== "erased").length;
+    assert.ok(left >= 4 && left < 7, String(left));
+    assert.deepEqual(await pendingOf("versions-many"), versions, "the list stays until all are done");
+    for (let run = 0; run < 3; run++) await apps.cleanUp();
+  });
+
+  assert.deepEqual(await statusesOf("versions-many", versions), versions.map(() => "erased"));
+  assert.equal(await pendingOf("versions-many"), undefined);
+  assert.equal(await erasedMark(other), true);
+});
+
+test("T-008 #6: a deleted app with many versions saves them over several runs, without S3 for each, and is marked last", async () => {
+  const name = "versions-deleted";
+  await withVersions(name, 6);
+  await addRecord(name);
+  const { erased, files } = countingFiles();
+  const db = beforeSavingVersions(() => mock.timers.tick(1000));
+  const apps = env.appsWith({ db, files, eraseMilliseconds: { run: 3000 } });
+  const saved = async () => (await env.db.send(new QueryCommand({
+    TableName: "aeppchen", KeyConditionExpression: "pk = :pk AND begins_with(sk, :v)", ExpressionAttributeValues: { ":pk": `APP#${name}`, ":v": "VERSION#" },
+  }))).Items!.filter((v) => v.status === "erased").length;
+
+  await atFixedTime(async () => {
+    await deleteNow(apps, name);
+    assert.deepEqual([await saved(), await erasedMark(name), await recordsOf(name)], [3, false, 0]);
+    await apps.cleanUp();
+    await apps.cleanUp();
+  });
+
+  assert.deepEqual([await saved(), await erasedMark(name)], [7, true]);
+  assert.ok(erased.every((prefix) => prefix === `apps/${name}/` || prefix === `exports/${name}/`), String(erased));
+});
+
+test("T-008 #6: a run that is out of time begins nothing, without an error", async () => {
+  const versions = await withVersions("run-over", 1);
+  const name = await withRecords("data-not-begun");
+  await deletedAndDue(name);
+  const apps = env.appsWith({ eraseMilliseconds: { run: 0 }, limits: { draftDays: -1 } });
+  env.kv.delete("app:run-over");
+
+  await apps.cleanUp();
+  await apps.tidy();
+  const repaired = await apps.repairEdge();
+
+  assert.deepEqual([await recordsOf(name), await erasedMark(name), repaired], [2, undefined, []]);
+  assert.deepEqual(await statusesOf("run-over", versions), ["draft"]);
+  await env.apps.cleanUp();
+  await env.apps.repairEdge();
+});
+
+test("T-008 #6: an app still not erased a day after erasing began fails the run, after the other apps, naming only it", async (t) => {
+  const error = t.mock.method(console, "error", () => {});
+  const name = await withRecords("data-overdue");
+  const apps = env.appsWith({ data: { erase: async (app) => app !== name } });
+  await deleteNow(apps, name);
+  const other = await withRecords("data-not-overdue");
+  await deletedAndDue(other);
+
+  await inDays(23 / 24, () => apps.cleanUp());
+  await deletedAndDue(await withRecords("data-after-overdue"));
+  await inDays(1.01, () => assert.rejects(apps.cleanUp(), { message: "data-overdue is still not erased a day after erasing was due." }));
+
+  assert.deepEqual(await both([other, "data-after-overdue"], erasedMark), [true, true]);
+  assert.equal(error.mock.callCount(), 1);
+  await inDays(1.01, () => assert.rejects(env.appsWith({ eraseMilliseconds: { run: 0 } }).cleanUp(), /still not erased/));
+  await inDays(1.01, () => env.apps.cleanUp());
+  assert.equal(await erasedMark(name), true);
+});
+
+test("T-008 #6: a version that another run saved first is no error, and counts if it was saved as erased", async () => {
+  for (const [name, change, marked] of [
+    ["saved-erased", "SET rev = rev + :one, #status = :status", true],
+    ["saved-other", "SET rev = rev + :one, #by = :status", false],
+  ] as const) {
+    await withVersions(name, 0);
+    const db = beforeSavingVersions((key) => env.db.send(new UpdateCommand({
+      TableName: "aeppchen", Key: key, UpdateExpression: change,
+      ExpressionAttributeNames: change.includes("#by") ? { "#by": "by" } : { "#status": "status" },
+      ExpressionAttributeValues: { ":one": 1, ":status": "erased" },
+    })));
+
+    await deleteNow(env.appsWith({ db }), name);
+
+    assert.equal(await erasedMark(name), marked, name);
+    await env.apps.cleanUp();
+    assert.equal(await erasedMark(name), true, name);
+  }
+});
+
+test("T-008 #6: erasing a version that could not be saved as erased says so, and the next run finishes", async () => {
+  const [version] = await withVersions("version-unsaved", 1);
+  const db = beforeSavingVersions((key) => env.db.send(new UpdateCommand({
+    TableName: "aeppchen", Key: key, UpdateExpression: "SET rev = rev + :one", ExpressionAttributeValues: { ":one": 1 },
+  })));
+
+  await assert.rejects(env.appsWith({ db }).eraseVersion(olivia, "version-unsaved", version!), /not erased yet/);
+
+  assert.deepEqual(await pendingOf("version-unsaved"), [version]);
+  await env.apps.cleanUp();
+  assert.deepEqual(await statusesOf("version-unsaved", [version!]), ["erased"]);
+});
+
+test("T-008 #6: erasing one version is not cut short by the time limit of a run", async () => {
+  const [version] = await withVersions("version-now", 1);
+
+  await env.appsWith({ eraseMilliseconds: { run: 0 } }).eraseVersion(olivia, "version-now", version!);
+
+  assert.deepEqual(await statusesOf("version-now", [version!]), ["erased"]);
+});
+
+test("T-008 #6: the daily tidy also runs when erasing fails, and the run still fails", async (t) => {
+  t.mock.method(console, "error", () => {});
+  const versions = await withVersions("tidied-anyway", 1);
+  const name = await withRecords("data-failing-daily");
+  const apps = env.appsWith({ data: { erase: async () => false }, limits: { draftDays: -1 } });
+  await deleteNow(apps, name);
+  const dailyRun = new Date("2030-01-01T03:00:00Z");
+
+  await inDays(1.01, () => assert.rejects(apps.cleanUpAll(dailyRun), /still not erased/));
+
+  assert.deepEqual(await statusesOf("tidied-anyway", versions), ["erased"]);
+  await env.apps.cleanUp();
+});
+
+test("T-008 #6: the app that has been due longest is served first", async () => {
+  const dueHoursAgo = { "order-c": 2, "order-a": 4, "order-d": 1, "order-b": 3 };
+  for (const [name, hours] of Object.entries(dueHoursAgo)) {
+    await env.apps.deploy(olivia, name, index());
+    await env.apps.delete(olivia, name);
+    await setEraseDate(name, Date.now() - hours * 3600_000);
+  }
+  const served: string[] = [];
+  // Each run has time for one app only.
+  const apps = env.appsWith({ data: { async erase(app) { served.push(app); mock.timers.tick(6000); return true; } }, eraseMilliseconds: { run: 5000 } });
+
+  await atFixedTime(async () => {
+    for (let run = 0; run < 4; run++) await apps.cleanUp();
+  });
+
+  assert.deepEqual(served, ["order-a", "order-b", "order-c", "order-d"]);
+  await env.apps.cleanUp();
+});
+
+test("T-008 #6: an app that is due for more than a day but was never begun is reported", async (t) => {
+  t.mock.method(console, "error", () => {});
+  const name = await withRecords("data-never-begun");
+  await env.apps.delete(olivia, name);
+  await setEraseDate(name, Date.now() - 25 * 3600_000);
+
+  await assert.rejects(env.appsWith({ eraseMilliseconds: { run: 0 } }).cleanUp(), /data-never-begun is still not erased/);
+
+  await env.apps.cleanUp();
+  assert.equal(await erasedMark(name), true);
+});
+
+test("T-008 #7: a write that was under way when the app was erased stores nothing", async () => {
+  const name = await withRecords("data-late");
+  let reached = () => {}, release = () => {};
+  const held = new Promise<void>((resolve) => { reached = resolve; });
+  const go = new Promise<void>((resolve) => { release = resolve; });
+  env.dataHooks.before = async (command) => {
+    if (!(command instanceof TransactWriteCommand)) return;
+    reached();
+    await go;
+  };
+  const write = assert.rejects(addRecord(name), /no longer available/);
+  await held;
+
+  await deleteNow(env.apps, name);
+  release();
+  await write;
+
+  assert.equal(await recordsOf(name), 0);
+});
+
+test("T-008 #8: an app deleted before the upgrade keeps the date it was shown", async () => {
+  const name = await withRecords("data-old");
+  await env.apps.delete(olivia, name);
+  await setEraseDate(name, Date.now() + 30 * 24 * 3600_000);
+
+  await inDays(29, () => env.apps.cleanUp());
+  assert.equal(await recordsOf(name), 2);
+  await inDays(31, () => env.apps.cleanUp());
+  assert.equal(await recordsOf(name), 0);
 });
