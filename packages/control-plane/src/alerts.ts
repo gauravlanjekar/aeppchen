@@ -1,5 +1,5 @@
 /** Terraform turns log lines that start this way into emails. Keep the words in step with infra/terraform/alerts.tf. */
-export const alert = (kind: "login" | "secret-expiry", message: string) => console.error(`ALERT ${kind}: ${message}`);
+export const alert = (kind: "login" | "secret-expiry" | "data", message: string) => console.error(`ALERT ${kind}: ${message}`);
 
 /** The scheduled job runs every 5 minutes. This picks one run a day. */
 export const isDailyRun = (time: Date) => time.getUTCHours() === 3 && time.getUTCMinutes() < 5;

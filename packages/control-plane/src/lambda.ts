@@ -4,6 +4,7 @@ import { handle } from "@hono/aws-lambda";
 import { warnBeforeExpiry } from "./alerts.ts";
 import { Apps } from "./apps.ts";
 import { kmsVault, kvsEdge, s3Files, ssmSecrets } from "./aws.ts";
+import { Data } from "./data.ts";
 import skill from "../../../skill/aeppchen/SKILL.md";
 import template from "../../../skill/aeppchen/template.html";
 import { Grants } from "./grants.ts";
@@ -26,7 +27,10 @@ const getClientSecret = refreshed(async () => {
 
 const db = DynamoDBDocumentClient.from(new DynamoDBClient({}), { marshallOptions: { removeUndefinedValues: true } });
 const edge = kvsEdge(env("KVS_ARN"));
-const apps = new Apps({ db, table: env("TABLE"), files: s3Files(env("BUCKET")), edge, limits: JSON.parse(process.env.LIMITS || "{}") });
+const apps = new Apps({
+  db, table: env("TABLE"), files: s3Files(env("BUCKET")), edge, data: new Data({ db, table: env("DATA_TABLE") }),
+  limits: JSON.parse(process.env.LIMITS || "{}"),
+});
 const oidc = oidcClient({ issuer: env("OIDC_ISSUER"), clientId: env("OIDC_CLIENT_ID"), getClientSecret });
 const signingSecret = selfMadeSecret(secrets, "signing-secret");
 const viewerSecret = selfMadeSecret(secrets, "viewer-secret", edge.setSecret);

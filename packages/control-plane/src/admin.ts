@@ -1,7 +1,7 @@
 import type { Context, Hono } from "hono";
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
 import { html } from "hono/html";
-import { APP_NAME, UNDO_DAYS, type App, type Apps, type Event, type User } from "./apps.ts";
+import { APP_NAME, dataWriters, UNDO_DAYS, type App,type Apps, type Event, type User } from "./apps.ts";
 import { seal, unseal } from "./tokens.ts";
 
 const COOKIE = "__Host-admin";
@@ -41,6 +41,10 @@ const audience = (app: App) =>
   : app.audience === "people" ? `Owner and ${app.people.length} invited`
   : "Only the owner";
 
+const sharedData = (app: App) =>
+  dataWriters(app) === "everyone" ? html`<span class="wide">Everyone who can open it can change shared data</span>`
+  : "Only the owner can change shared data";
+
 const day = (iso: string) => iso.slice(0, 10);
 const status = (app: App) =>
   app.deleteAfter ? html`<span class="wide">Erased after ${day(app.deleteAfter)}</span>`
@@ -48,11 +52,14 @@ const status = (app: App) =>
   : app.live ? `Online, version from ${publishedAt(app.live)}`
   : html`<span class="quiet">Not published</span>`;
 
+const erasure = ({ at, erased, erasedAt }: NonNullable<App["deleted"]>) => (erased ? `Erased on ${day(erasedAt ?? at)}` : "Being erased");
+
 const EVENTS: Record<string, (e: Event) => string> = {
   create: () => "Created", publish: () => "Published a version", rollback: () => "Went back to an earlier version",
   set_access: (e) => `Changed who can open it: ${{ company: "everyone in the company", people: "invited people", private: "only the owner" }[String(e.audience)]}`,
+  set_data_access: (e) => `Changed who can change its shared data: ${e.writers === "everyone" ? "everyone who can open it" : "only the owner"}`,
   take_offline: () => "Took it offline", bring_online: () => "Brought it back online", delete: () => "Deleted it, with time to undo",
-  erase_version: () => "Erased one version", erase: () => "Erased all files", export: () => "Downloaded a copy", tidy: (e) => `Erased ${(e.versions as string[]).length} old or unfinished versions`, change_owner: (e) => `Changed the owner from ${e.from} to ${e.to}`,
+  erase_version: () => "Erased one version", erase: () => "Started erasing it for good",export: () => "Downloaded a copy", tidy: (e) => `Erased ${(e.versions as string[]).length} old or unfinished versions`, change_owner: (e) => `Changed the owner from ${e.from} to ${e.to}${e.writersReset ? ". Only the new owner can now change its shared data" : ""}`,
 };
 
 const layout = (title: string, body: unknown) => html`<!doctype html>
@@ -136,16 +143,16 @@ ${shown.length
 
     return c.html(layout(name, html`
 <p><a href="/admin">All apps</a></p>
-<header><div><h1>${name}</h1><p class="quiet">${app.deleted ? `Erased on ${day(app.deleted.at)}` : html`${app.owner.email} · ${audience(app)} · ${status(app)}`}</p></div></header>
+<header><div><h1>${name}</h1><p class="quiet">${app.deleted ? erasure(app.deleted) : html`${app.owner.email} · ${audience(app)} · ${sharedData(app)} · ${status(app)}`}</p></div></header>
 ${app.deleted ? "" : html`<div class="card">
 ${app.offline
   ? action("online", app.deleteAfter ? "Cancel the deletion and bring the app back online." : "Bring the app back online for the people it is shared with.", "Bring back online")
   : ""}
 ${app.offline?.by === "admin" ? "" : action("offline", "Nobody can open the app, and only an admin can bring it back. Its files are kept.", "Take offline")}
-${action("owner", "Give the app to someone else. The current owner loses access unless it is shared with them.", "Change owner",
+${action("owner", "Give the app to someone else. The current owner loses access unless it is shared with them. Only the new owner can then change its shared data, until they decide otherwise.", "Change owner",
     html`<input type="email" name="email" required placeholder="New owner's sign-in name" aria-label="New owner's sign-in name">`)}
 ${app.deleteAfter ? "" : action("delete", `Take the app offline and erase it after ${UNDO_DAYS} days. Until then it can be brought back.`, "Delete", "", true)}
-${action("delete-now", html`Erase the app and all its versions <b>now</b>. This cannot be undone.`, "Delete now",
+${action("delete-now", html`Erase the app, all its versions and its shared data <b>now</b>. This cannot be undone.`, "Delete now",
     html`<input name="typed" required autocomplete="off" placeholder="Type the app's name" aria-label="Type the app's name">`, true)}
 </div>`}
 <h2>History</h2>

@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { createHmac, randomUUID } from "node:crypto";
 import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { after, before, mock, test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
-import { GetCommand, PutCommand } from "@aws-sdk/lib-dynamodb";
+import { DeleteCommand, GetCommand, PutCommand, QueryCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { Client as ModernClient, StreamableHTTPClientTransport as ModernTransport } from "@modelcontextprotocol/client";
@@ -14,12 +15,16 @@ import { SkillsClient } from "@modelcontextprotocol/client/ext/skills";
 import { GRANT_SECONDS } from "../src/grants.ts";
 import { allowedRedirect } from "../src/http.ts";
 import { warnings } from "../src/tools.ts";
-import { seal, sha256, unseal, viewerToken } from "../src/tokens.ts";
-import { guide, SECRET, start, VIEWER_SECRET } from "./setup.ts";
+import { readSession, seal, sha256, unseal, viewerToken } from "../src/tokens.ts";
+import { DATA_TABLE, guide, SECRET, start, VIEWER_SECRET } from "./setup.ts";
 
 const CALLBACK = "http://localhost:3118/callback";
 const page = "<!doctype html><h1>Première démo ✓</h1>";
 const index = (content = page) => [{ path: "index.html", content }];
+const someone = { sub: "oid-a", email: "a@example.com" };
+/** The edge's answer to a link that does not work: the same address without the token. */
+const toWaiting = { status: 302, location: "/_aeppchen/session", cookie: undefined, referrerPolicy: "no-referrer" };
+const waiting = { status: 200, location: undefined, cookie: undefined, referrerPolicy: "no-referrer" };
 const unsealIgnoringTime = (token: string) => JSON.parse(Buffer.from(token.split(".")[0]!, "base64url").toString()).data;
 let env: Awaited<ReturnType<typeof start>>;
 let olivia: Awaited<ReturnType<typeof connectAs>>;
@@ -134,11 +139,11 @@ test("the edge refuses forged, expired and foreign sessions", async () => {
   const epoch = 1;
   const bad = {
     "another app's session": mine,
-    "changed app name": mine.replace("s.demo.", "s.other."),
-    expired: viewerToken(VIEWER_SECRET, "s", "other", epoch, "a@example.com", -1),
-    "exchange token": viewerToken(VIEWER_SECRET, "x", "other", epoch, "a@example.com", 60),
-    "old epoch": viewerToken(VIEWER_SECRET, "s", "other", 0, "a@example.com", 60),
-    "wrong secret": viewerToken("nope", "s", "other", epoch, "a@example.com", 60),
+    "changed app name": mine.replace("s2.demo.", "s2.other."),
+    expired: viewerToken(VIEWER_SECRET, "s2", "other", epoch, someone, -1),
+    "exchange token": viewerToken(VIEWER_SECRET, "x2", "other", epoch, someone, 60),
+    "old epoch": viewerToken(VIEWER_SECRET, "s2", "other", 0, someone, 60),
+    "wrong secret": viewerToken("nope", "s2", "other", epoch, someone, 60),
     garbage: "a.b",
   };
   for (const [name, cookie] of Object.entries(bad)) assert.equal((await env.view("other", "/", cookie)).status, 302, name);
@@ -151,8 +156,155 @@ test("the edge refuses forged, expired and foreign sessions", async () => {
     assert.equal((await env.view("other", uri, good)).status, 404, uri);
   }
   // A session cannot be exchanged for a longer one, and a failed exchange must not redirect in a loop.
-  assert.deepEqual(await env.view("other", "/_aeppchen/session", "", { t: good }), { status: 200, location: undefined, cookie: undefined });
+  const badLinks = {
+    ...bad,
+    "exchange token": good, // a session where the link's token belongs
+    "expired link": viewerToken(VIEWER_SECRET, "x2", "other", epoch, someone, -1),
+    "old epoch link": viewerToken(VIEWER_SECRET, "x2", "other", 0, someone, 60),
+    "another app's link": viewerToken(VIEWER_SECRET, "x2", "demo", epoch, someone, 60),
+    "wrongly signed link": viewerToken("nope", "x2", "other", epoch, someone, 60),
+    empty: "",
+  };
+  for (const [name, t] of Object.entries(badLinks)) assert.deepEqual(await env.view("other", "/_aeppchen/session", "", { t }), toWaiting, name);
   assert.equal((await env.view("does-not-exist")).location, `${env.base}/login?app=does-not-exist`);
+});
+
+/** A token with any content, signed as viewerToken signs. */
+const signed = (parts: (string | number)[], secret = VIEWER_SECRET) => `${parts.join(".")}.${createHmac("sha256", secret).update(parts.join(".")).digest("hex")}`;
+const hex = (text: string) => Buffer.from(text).toString("hex");
+const later = () => Math.floor(Date.now() / 1000) + 60;
+const signedOut = {
+  status: 401, location: undefined, cookie: undefined, cacheControl: "private, no-store",
+  body: '{"error":"signed_out","message":"You are signed out. Reload the page to sign in again."}',
+};
+const DATA = "/_aeppchen/data/tasks";
+
+test("T-001 #1: the login cookie names the person's permanent ID and email", async () => {
+  await olivia.call("deploy", { app: "who", files: index() });
+  assert.deepEqual(readSession(VIEWER_SECRET, await sessionFor("who", "olivia")), { app: "who", epoch: 1, sub: "oid-olivia", email: "olivia@example.com" });
+
+  await shareWithCompany("who", "olivia"); // invitations accept only ASCII addresses
+  const claims = env.idp.overrides as Record<string, string>;
+  try {
+    Object.assign(claims, { oid: "oid-zoé", preferred_username: "Zoé@example.com" });
+    const session = readSession(VIEWER_SECRET, await sessionFor("who", "zoe"));
+    assert.deepEqual([session?.sub, session?.email], ["oid-zoé", "zoé@example.com"]);
+  } finally {
+    for (const k of Object.keys(claims)) delete claims[k];
+  }
+});
+
+test("T-001 #2: readSession refuses everything that is not a valid session", () => {
+  const who = hex(JSON.stringify(someone));
+  const good = viewerToken(VIEWER_SECRET, "s2", "demo", 1, someone, 60);
+  const [kind, app, epoch, expires, , signature] = good.split(".") as string[];
+  assert.ok(readSession(VIEWER_SECRET, good), "the control case");
+  const bad: Record<string, string | undefined> = {
+    "no cookie": undefined,
+    "wrong secret": viewerToken("nope", "s2", "demo", 1, someone, 60),
+    expired: viewerToken(VIEWER_SECRET, "s2", "demo", 1, someone, -1),
+    "exchange token": viewerToken(VIEWER_SECRET, "x2", "demo", 1, someone, 60),
+    "old s token": signed(["s", "demo", 1, later(), hex(someone.email)]),
+    "old s token with new content": signed(["s", "demo", 1, later(), who]),
+    "changed app": good.replace(".demo.", ".other."),
+    "changed epoch": good.replace(".demo.1.", ".demo.2."),
+    "changed person": [kind, app, epoch, expires, hex('{"sub":"x","email":"x"}'), signature].join("."),
+    "missing part": signed(["s2", "demo", 1, later()]),
+    "seventh part": `${good}.x`,
+    "signed seventh part": signed(["s2", "demo", 1, later(), who, "x"]),
+  };
+  const contents = [
+    "not JSON", "null", '"text"', "[]", "{}", '{"sub":"a"}', '{"email":"a"}', '{"sub":"","email":"a"}', '{"sub":"a","email":""}',
+    '{"sub":1,"email":"a"}', '{"sub":"a","email":["a"]}',
+  ];
+  for (const content of contents) bad[content] = signed(["s2", "demo", 1, later(), hex(content)]);
+  for (const [name, cookie] of Object.entries(bad)) assert.equal(readSession(VIEWER_SECRET, cookie), null, name);
+  for (const secret of ["", undefined]) {
+    assert.equal(readSession(secret, signed(["s2", "demo", 1, later(), who], "")), null, `secret ${secret}`);
+    assert.equal(readSession(secret, good), null, `secret ${secret}`);
+  }
+});
+
+test("T-001 #3: with a session, data requests leave the edge unchanged", async () => {
+  await olivia.call("deploy", { app: "with-data", files: index() });
+  const session = await sessionFor("with-data", "olivia");
+  for (const method of ["GET", "PUT", "DELETE"]) {
+    assert.deepEqual(await env.view("with-data", DATA, session, {}, {}, method), { status: 200, forwarded: { method, uri: DATA, cookie: session } }, method);
+  }
+  // The "anything changed?" check and a single record are data paths too.
+  for (const uri of ["/_aeppchen/data/", `${DATA}/0b7e9c52-1f7a-4a3e-9d5a-2f2f6c1d8e11`]) {
+    assert.deepEqual(await env.view("with-data", uri, session), { status: 200, forwarded: { method: "GET", uri, cookie: session } }, uri);
+  }
+});
+
+test("T-001 #4: without a valid session a data request gets 401 signed_out, never a redirect", async () => {
+  await olivia.call("deploy", { app: "locked-data", files: index() });
+  const session = await sessionFor("locked-data", "olivia");
+  const bad = {
+    "no session": "",
+    "old epoch": viewerToken(VIEWER_SECRET, "s2", "locked-data", 0, someone, 60),
+    "another app's session": viewerToken(VIEWER_SECRET, "s2", "demo", 1, someone, 60),
+    "old s cookie": signed(["s", "locked-data", 1, later(), hex(someone.email)]),
+  };
+  for (const [name, cookie] of Object.entries(bad)) assert.deepEqual(await env.view("locked-data", DATA, cookie), signedOut, name);
+  assert.deepEqual(await env.view("no-such-app", DATA, session), signedOut, "no such app");
+  const secret = env.kv.get("session_secret")!;
+  env.kv.delete("session_secret");
+  try {
+    for (const method of ["GET", "PUT", "DELETE"]) assert.deepEqual(await env.view("locked-data", DATA, session, {}, {}, method), signedOut, `no secret, ${method}`);
+  } finally {
+    env.kv.set("session_secret", secret);
+  }
+});
+
+test("T-001 #4: an empty stored secret accepts no session, though anyone can sign with it", async () => {
+  await olivia.call("deploy", { app: "empty-secret", files: index() });
+  const person = hex(JSON.stringify(someone));
+  const cookie = signed(["s2", "empty-secret", 1, later(), person], "");
+  const secret = env.kv.get("session_secret")!;
+  env.kv.set("session_secret", "");
+  try {
+    assert.deepEqual(await env.view("empty-secret", DATA, cookie), signedOut);
+    assert.equal((await env.view("empty-secret", "/", cookie)).location, `${env.base}/login?app=empty-secret`);
+    assert.deepEqual(await env.view("empty-secret", "/_aeppchen/session", "", { t: signed(["x2", "empty-secret", 1, later(), person], "") }), toWaiting);
+  } finally {
+    env.kv.set("session_secret", secret);
+  }
+});
+
+test("T-001 #5: cookies and login links of the old kind are not accepted", async () => {
+  await olivia.call("deploy", { app: "upgraded", files: index() });
+  const email = hex("olivia@example.com");
+  const old = await env.view("upgraded", "/", signed(["s", "upgraded", 1, later(), email]));
+  assert.deepEqual([old.status, old.location], [302, `${env.base}/login?app=upgraded`]);
+  assert.deepEqual(await env.view("upgraded", "/_aeppchen/session", "", { t: signed(["x", "upgraded", 1, later(), email]) }), toWaiting);
+});
+
+test("a login link that fails leads once to the waiting page, at an address without the token", async () => {
+  await olivia.call("deploy", { app: "dead-link", files: index() });
+  const failThenFollow = async (app: string, why: string) => {
+    const first = await env.view(app, "/_aeppchen/session", "", { t: "bad" });
+    assert.deepEqual(first, toWaiting, why);
+    assert.deepEqual(await env.view(app, first.location!), waiting, why);
+  };
+  await failThenFollow("dead-link", "bad token");
+  await failThenFollow("no-such-app", "no such app");
+  const secret = env.kv.get("session_secret")!;
+  env.kv.delete("session_secret");
+  try {
+    await failThenFollow("dead-link", "no secret");
+  } finally {
+    env.kv.set("session_secret", secret);
+  }
+});
+
+test("T-001 #6: only paths below /_aeppchen/data/ are data paths", async () => {
+  await olivia.call("deploy", { app: "near-data", files: index() });
+  const session = await sessionFor("near-data", "olivia");
+  assert.equal((await env.view("near-data", DATA, session)).status, 200, "the control case");
+  for (const uri of ["/_aeppchen/data", "/_aeppchen/database/x", "/_aeppchen/data/../x"]) {
+    assert.equal((await env.view("near-data", uri, session)).status, 404, uri);
+  }
 });
 
 test("company login cannot be forged or finished in another browser", async () => {
@@ -310,7 +462,7 @@ test("admins can act on an app, but not by accident or on behalf of another site
   assert.ok([...env.objects.keys()].some((k) => k.startsWith("apps/managed/")));
   assert.equal((await act({ ticket: ticketIn(await load()), action: "delete-now", typed: "managed" })).status, 303);
   assert.ok(![...env.objects.keys()].some((k) => k.startsWith("apps/managed/")));
-  assert.match(await load(), /Erased on[\s\S]*ada@example\.com[\s\S]*Erased all files/);
+  assert.match(await load(), /Erased on[\s\S]*ada@example\.com[\s\S]*Started erasing it for good/);
 });
 
 test("only the owner's own click opens an app to the whole company", async () => {
@@ -332,6 +484,193 @@ test("only the owner's own click opens an app to the whole company", async () =>
   assert.equal((await openAs("wide", "ben")).status, 403);
 });
 
+const dataLink = (app: string) => `${env.base}/share-data?app=${app}`;
+const dataConfirmPage = async (app: string, as = "olivia") => (await companyLogin(dataLink(app), as)).text();
+const allowEveryone = async (app: string) => {
+  const res = await post("/share-data", { confirm: confirmField(await dataConfirmPage(app))! });
+  assert.equal(res.status, 200);
+};
+const writersOf = async (app: string) => (await olivia.call("get_app", { app })).who_can_change_data;
+const adminCookie = () => `__Host-admin=${seal(SECRET, "admin", { sub: "oid-ada", email: "ada@example.com", guest: false }, 600)}`;
+/** Creates one record through the data API, as the app in a browser would. */
+const writer = (app: string, session: string) => {
+  const site = env.dataSite();
+  return async () => {
+    const id = randomUUID();
+    const body = JSON.stringify({ rev: 0, data: { title: "Order more apples" } });
+    const headers = { origin: `https://${app}.apps.test`, "content-type": "application/json", "x-amz-content-sha256": sha256(body) };
+    return (await site.request(app, `${DATA}/${id}`, { method: "PUT", cookie: session, headers, body })).status;
+  };
+};
+
+test("T-004 #1: a change of who can change data works on the next request and ends no session", async () => {
+  await olivia.call("deploy", { app: "team-list", files: index() });
+  await olivia.call("set_access", { app: "team-list", audience: "people", people: ["asha@example.com"] });
+  const session = await sessionFor("team-list", "asha");
+  const write = writer("team-list", session);
+  assert.equal(await write(), 403);
+
+  await allowEveryone("team-list");
+  assert.equal(await write(), 201);
+  assert.equal(await writersOf("team-list"), "everyone");
+
+  const back = await olivia.call("set_data_access", { app: "team-list", who_can_change: "owner" });
+  assert.equal(back.who_can_change_data, "owner");
+  assert.equal(await write(), 403);
+  assert.equal((await env.view("team-list", "/", session)).status, 200);
+
+  const history = await (await get(`${env.base}/admin/app?name=team-list`, adminCookie())).text();
+  assert.match(history, /shared data: only the owner[\s\S]*shared data: everyone who can open it/);
+});
+
+test("T-004 #1: asking for everyone through the tool changes nothing, whoever can open the app", async () => {
+  await olivia.call("deploy", { app: "ask-first", files: index() });
+  for (const audience of ["private", "people", "company"]) {
+    if (audience === "company") await shareWithCompany("ask-first", "olivia");
+    else await olivia.call("set_access", { app: "ask-first", audience, people: audience === "people" ? ["asha@example.com"] : [] });
+
+    const asked = await olivia.call("set_data_access", { app: "ask-first", who_can_change: "everyone" });
+
+    assert.deepEqual([asked.changed, asked.confirm_at], [false, dataLink("ask-first")], audience);
+    assert.equal(await writersOf("ask-first"), "owner", audience);
+  }
+});
+
+test("T-004 #2: an unknown value is refused, and every try counts towards the changes per hour", async () => {
+  await olivia.call("deploy", { app: "counted", files: index() });
+  assert.ok((await olivia.call("set_data_access", { app: "counted", who_can_change: "anyone" })).error);
+  assert.equal(await writersOf("counted"), "owner");
+
+  const hour = Math.floor(Date.now() / 3600_000);
+  const changes = async () => (await env.db.send(new GetCommand({ TableName: "aeppchen", Key: { pk: "USER#oid-olivia", sk: `CHANGES#${hour}` } }))).Item!.changes;
+  const before = await changes();
+  await olivia.call("set_data_access", { app: "counted", who_can_change: "owner" });
+  await olivia.call("set_data_access", { app: "counted", who_can_change: "everyone" });
+  assert.equal(await changes(), before + 2);
+});
+
+test("T-004 #4: the pages say the truth about shared data", async () => {
+  await olivia.call("deploy", { app: "truthful", files: index() });
+  const sharePage = async () => (await companyLogin(`${env.base}/share?app=truthful`, "olivia")).text();
+  assert.match(await sharePage(), /will not be able to change its shared data/);
+  await allowEveryone("truthful");
+  assert.match(await sharePage(), /also be able to <b>change and delete<\/b> its shared data\. Their changes and deletions cannot be undone\./);
+
+  const download = await (await companyLogin(`${env.base}/export?app=truthful`, "olivia")).text();
+  assert.match(download, /Shared data is not included/);
+  assert.ok(!download.includes("all of its data"));
+
+  const registered: any = await (await fetch(`${env.base}/register`, { method: "POST", body: JSON.stringify({ redirect_uris: [CALLBACK] }) })).json();
+  const request = { client_id: registered.client_id, redirect_uri: CALLBACK, response_type: "code", code_challenge: "c", code_challenge_method: "S256" };
+  const consent = await companyLogin(`${env.base}/authorize?${new URLSearchParams(request)}`, "olivia");
+  const connect = await consent.text();
+  assert.match(connect, /choose who can change their shared data/);
+  assert.match(connect, /<li>read all files, including earlier versions<\/li>/);
+});
+
+test("T-004 #9: only the signed-in owner gets the page that lets everyone change data", async () => {
+  await olivia.call("deploy", { app: "owners-page", files: index() });
+  const signedOut = await get(dataLink("owners-page"));
+  assert.equal(signedOut.status, 302);
+  assert.equal(confirmField(await signedOut.text()), undefined);
+  const other = await companyLogin(dataLink("owners-page"), "ben");
+  assert.equal(other.status, 403);
+  assert.equal(confirmField(await other.text()), undefined);
+
+  const token = confirmField(await dataConfirmPage("owners-page"))!;
+  const { user, app, rev } = unseal<any>(SECRET, "share-data", token)!;
+  assert.deepEqual([user.sub, app, typeof rev], ["oid-olivia", "owners-page", "number"]);
+});
+
+test("T-004 #9: a confirmation of one kind, an expired one or an old one is refused", async () => {
+  await olivia.call("deploy", { app: "mix-up", files: index() });
+  const dataToken = confirmField(await dataConfirmPage("mix-up"))!;
+  const shareToken = confirmField(await (await companyLogin(`${env.base}/share?app=mix-up`, "olivia")).text())!;
+  const expired = seal(SECRET, "share-data", unsealIgnoringTime(dataToken), -1);
+
+  assert.equal((await post("/share-data", { confirm: shareToken })).status, 400, "a share token");
+  assert.equal((await post("/share", { confirm: dataToken })).status, 400, "a share-data token");
+  assert.equal((await post("/share-data", { confirm: expired })).status, 400, "expired");
+  await olivia.call("set_access", { app: "mix-up", audience: "people", people: ["asha@example.com"] });
+  assert.equal((await post("/share-data", { confirm: dataToken })).status, 403, "the app changed after the page was shown");
+
+  const found = await olivia.call("get_app", { app: "mix-up" });
+  assert.deepEqual([found.who_can_change_data, found.audience], ["owner", "people"]);
+});
+
+test("T-004 #9: a confirmation button lasts 5 minutes, and no other site can frame its page", async () => {
+  await olivia.call("deploy", { app: "short-lived", files: index() });
+  for (const type of ["share", "share-data"]) {
+    const res = await companyLogin(`${env.base}/${type}?app=short-lived`, "olivia");
+    assert.match(res.headers.get("content-security-policy")!, /frame-ancestors 'none'/, type);
+    const body = confirmField(await res.text())!.split(".")[0]!;
+    const left = JSON.parse(Buffer.from(body, "base64url").toString()).exp - Date.now() / 1000;
+    assert.ok(left > 240 && left <= 300, `${type}: ${left} seconds left`);
+  }
+});
+
+test("T-004 #10: the page says who can change the data, for how long, and that it cannot be undone", async () => {
+  await olivia.call("deploy", { app: "warned", files: index() });
+  const body = await dataConfirmPage("warned");
+  assert.match(body, /Everyone who can open <b>warned<\/b>, <b>including people invited later<\/b>, will be able to add, change and delete <b>all<\/b> records/);
+  assert.match(body, /Their changes and deletions cannot be undone\. You can let only yourself change it again at any time: ask Claude\./);
+});
+
+test("T-004 #10: the page says who can open the app, now or once it is online", async () => {
+  await olivia.call("deploy", { app: "openers", files: index() });
+  assert.match(await dataConfirmPage("openers"), /Right now, only you can open it\./);
+  await olivia.call("set_access", { app: "openers", audience: "people", people: ["asha@example.com", "ben@example.com"] });
+  assert.match(await dataConfirmPage("openers"), /Right now, you and the people you invited \(2\) can open it\./);
+  await olivia.call("set_online", { app: "openers", online: false });
+  assert.match(await dataConfirmPage("openers"), /Once it is online, you and the people you invited \(2\) can open it\./);
+  await olivia.call("add_files", { app: "openers-draft", files: index() });
+  assert.match(await dataConfirmPage("openers-draft"), /Once it is online, only you can open it\./);
+});
+
+test("T-004 #9: a used or old confirmation is refused, also when it is already wide open", async () => {
+  await olivia.call("deploy", { app: "once", files: index() });
+  for (const type of ["share", "share-data"]) {
+    const link = `${env.base}/${type}?app=once`;
+    const old = confirmField(await (await companyLogin(link, "olivia")).text())!;
+    const used = confirmField(await (await companyLogin(link, "olivia")).text())!;
+    assert.equal((await post(`/${type}`, { confirm: used })).status, 200, type);
+
+    assert.equal((await post(`/${type}`, { confirm: used })).status, 403, `${type}: used`);
+    assert.equal((await post(`/${type}`, { confirm: old })).status, 403, `${type}: old`);
+  }
+  assert.match((await dataConfirmPage("once")), /Already allowed[\s\S]*Everyone who can open <b>once<\/b> can change its shared data\./);
+});
+
+test("T-004 #3: the admin sees who can change shared data, and that a new owner starts alone", async () => {
+  await olivia.call("deploy", { app: "moved", files: index() });
+  const url = `${env.base}/admin/app?name=moved`;
+  const load = async () => (await get(url, adminCookie())).text();
+  assert.match(await load(), /Only the owner can change shared data/);
+  assert.match(await load(), /Only the new owner can then change its shared data, until they decide otherwise\./);
+  await allowEveryone("moved");
+  assert.match(await load(), /Everyone who can open it can change shared data/);
+
+  await openAs("moved", "ben"); // signs in, so the admin can choose ben
+  const ticket = (await load()).match(/name="ticket" value="([^"]+)"/)![1]!;
+  const moved = await fetch(url, {
+    method: "POST", body: new URLSearchParams({ ticket, action: "owner", email: "ben@example.com" }), headers: { cookie: adminCookie() }, redirect: "manual",
+  });
+
+  assert.equal(moved.status, 303);
+  const after = await load();
+  assert.match(after, /Only the owner can change shared data/);
+  assert.match(after, /to ben@example\.com\. Only the new owner can now change its shared data/);
+});
+
+test("T-004 #4: the tools say what shared data is, what it is not and who inviting lets change it", async () => {
+  const { tools } = await olivia.client.listTools();
+  const described = (name: string) => tools.find((t) => t.name === name)!.description!;
+  assert.match(described("set_data_access"), /saves through Aeppchen's data service\. It is not the app's files and not what a visitor's browser keeps/);
+  assert.match(described("set_access"), /people you add can also change and delete its shared data\. Tell the user before adding them\./);
+  assert.match(described("export_app"), /Shared data \(what people saved while using the app\) is not in the file\./);
+  assert.match(described("get_app"), /who can change its shared data/);
+});
+
 test("Claude can take an app offline, bring it back and delete it", async () => {
   await olivia.call("deploy", { app: "by-claude", files: index() });
   const session = await sessionFor("by-claude", "olivia");
@@ -341,7 +680,94 @@ test("Claude can take an app offline, bring it back and delete it", async () => 
   assert.equal((await openAs("by-claude", "olivia")).status, 302);
   const deleted = await olivia.call("delete_app", { app: "by-claude" });
   assert.equal(deleted.status, "deleted");
-  assert.ok(Date.parse(deleted.files_erased_after) > Date.now() + 29 * 24 * 3600_000);
+  const days = (Date.parse(deleted.files_erased_after) - Date.now()) / (24 * 3600_000);
+  assert.ok(days > 22.9 && days <= 23, String(days));
+});
+
+/** A signed-in admin looking at one app, and pressing its buttons. */
+const adminOn = (app: string) => {
+  const cookie = `__Host-admin=${seal(SECRET, "admin", { sub: "oid-ada", email: "ada@example.com", guest: false }, 600)}`;
+  const load = async () => (await get(`${env.base}/admin/app?name=${app}`, cookie)).text();
+  const act = async (fields: Record<string, string>) => {
+    const ticket = (await load()).match(/name="ticket" value="([^"]+)"/)![1]!;
+    return fetch(`${env.base}/admin/app`, { method: "POST", body: new URLSearchParams({ ticket, ...fields }), headers: { cookie }, redirect: "manual" });
+  };
+  return { load, act };
+};
+
+/** Creates a record the way the app's own page would. */
+const putRecord = (app: string, session: string) => {
+  const body = JSON.stringify({ rev: 0, data: { n: 1 } });
+  return env.dataSite().request(app, `${DATA}/${randomUUID()}`, {
+    method: "PUT", body, cookie: session,
+    headers: { "sec-fetch-site": "same-origin", origin: `https://${app}.apps.test`, "content-type": "application/json", "x-amz-content-sha256": sha256(body) },
+  });
+};
+
+test("T-008 #6: when erasing the data fails, the admin sees 'Being erased' and no error, and the next run finishes", async (t) => {
+  t.mock.method(console, "warn", () => {});
+  await olivia.call("deploy", { app: "erase-later", files: index() });
+  assert.equal((await putRecord("erase-later", await sessionFor("erase-later", "olivia"))).status, 201);
+  const admin = adminOn("erase-later");
+  env.dataHooks.before = (command) => { if (command instanceof DeleteCommand) throw new Error("unavailable"); };
+  try {
+    assert.equal((await admin.act({ action: "delete-now", typed: "erase-later" })).status, 303);
+    const page = await admin.load();
+    assert.match(page, /Being erased/);
+    assert.doesNotMatch(page, /Erased on/);
+  } finally {
+    env.dataHooks.before = undefined;
+  }
+
+  await env.apps.cleanUp();
+
+  assert.match(await admin.load(), /Erased on/);
+});
+
+test("T-008 #6: the admin sees the day erasing was done, or the day it began for apps erased before", async () => {
+  await olivia.call("deploy", { app: "erased-dates", files: index() });
+  const admin = adminOn("erased-dates");
+  await admin.act({ action: "delete-now", typed: "erased-dates" });
+  const setDeleted = (deleted: object) => env.db.send(new UpdateCommand({
+    TableName: "aeppchen", Key: { pk: "APP#erased-dates", sk: "META" }, UpdateExpression: "SET deleted = :deleted", ExpressionAttributeValues: { ":deleted": deleted },
+  }));
+  const began = { at: "2020-01-01T00:00:00.000Z", erased: true };
+
+  await setDeleted({ ...began, erasedAt: "2020-02-02T00:00:00.000Z" });
+  assert.match(await admin.load(), /Erased on 2020-02-02/);
+  await setDeleted(began);
+
+  assert.match(await admin.load(), /Erased on 2020-01-01/);
+});
+
+test("T-008 #7: a session from before the deletion cannot write, neither before nor after erasing", async () => {
+  await olivia.call("deploy", { app: "gone-data", files: index() });
+  const session = await sessionFor("gone-data", "olivia");
+  assert.equal((await putRecord("gone-data", session)).status, 201, "the control case");
+
+  await olivia.call("delete_app", { app: "gone-data" });
+  assert.equal((await putRecord("gone-data", session)).status, 401);
+  assert.equal((await adminOn("gone-data").act({ action: "delete-now", typed: "gone-data" })).status, 303);
+  assert.equal((await putRecord("gone-data", session)).status, 401);
+
+  const { Items } = await env.db.send(new QueryCommand({
+    TableName: DATA_TABLE, KeyConditionExpression: "pk = :pk", ExpressionAttributeValues: { ":pk": "APP#gone-data" },
+  }));
+  assert.deepEqual(Items!.map((item) => item.sk), ["STATS"]);
+});
+
+test("T-008 #8: no text about deleting apps still says 30 days", async () => {
+  await olivia.call("deploy", { app: "texts", files: index() });
+  const { tools } = await olivia.client.listTools();
+  const described = (name: string) => tools.find((tool) => tool.name === name)!.description!;
+  const texts = {
+    delete_app: described("delete_app"), set_online: described("set_online"),
+    skill: guide.skill.split("\n").find((line) => line.includes("`delete_app`"))!, admin: await adminOn("texts").load(),
+  };
+  for (const [where, value] of Object.entries(texts)) {
+    assert.match(value, /23 days/, where);
+    assert.doesNotMatch(value, /30 days/, where);
+  }
 });
 
 const text = async (res: Response) => ({ status: res.status, body: await res.text() });
@@ -756,7 +1182,7 @@ test("the built bundle makes its own secret and answers Lambda events", async ()
   }).listen(0);
   after(() => { ssm.close(); ssm.closeAllConnections(); });
   Object.assign(process.env, {
-    AWS_REGION: "eu-central-1", TABLE: "t", BUCKET: "b", KVS_ARN: "k", APPS_DOMAIN: "apps.test", SECRETS_PREFIX: "/aeppchen",
+    AWS_REGION: "eu-central-1", TABLE: "t", DATA_TABLE: "d", BUCKET: "b", KVS_ARN: "k", APPS_DOMAIN: "apps.test", SECRETS_PREFIX: "/aeppchen",
     KMS_KEY: "key", OIDC_ISSUER: env.idp.issuer, OIDC_CLIENT_ID: "client", AWS_ENDPOINT_URL_SSM: `http://localhost:${(ssm.address() as any).port}`,
     AWS_ACCESS_KEY_ID: "x", AWS_SECRET_ACCESS_KEY: "y",
   });

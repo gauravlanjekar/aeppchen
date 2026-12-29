@@ -58,12 +58,23 @@ variable "limits" {
     draftDays        = optional(number, 7)
     appsPerPerson    = optional(number, 25)
     changesPerHour   = optional(number, 200)
+    # Shared data. The last two are for one person in one app, and changes count as requests too.
+    recordKilobytes     = optional(number, 100)
+    recordsPerApp       = optional(number, 10000)
+    dataMegabytesPerApp = optional(number, 20)
+    requestsPerMinute   = optional(number, 120)
+    changesPerMinute    = optional(number, 30)
   })
   default     = {}
-  description = "Limits per version, app and person. Give only the ones to change."
+  description = "Limits per version, app, person and record of shared data. Give only the ones to change."
   validation {
     condition     = alltrue([for v in values(var.limits) : v >= 1])
     error_message = "Every limit must be at least 1."
+  }
+  # DynamoDB stores at most 400 KB per item, and an item holds more than the record's data.
+  validation {
+    condition     = var.limits.recordKilobytes <= 350
+    error_message = "recordKilobytes can be at most 350."
   }
 }
 
@@ -79,10 +90,26 @@ variable "alert_monthly_usd" {
   description = "Monthly amount in US dollars for the cost alert."
 }
 
+variable "alert_data_requests_per_hour" {
+  type        = number
+  default     = 100000
+  description = "An email when apps ask for shared data more often than this in one hour. 100,000 is about 280 open apps that check every 10 seconds."
+  validation {
+    condition     = var.alert_data_requests_per_hour >= 1
+    error_message = "alert_data_requests_per_hour must be at least 1."
+  }
+}
+
 variable "max_concurrency" {
   type        = number
   default     = -1
-  description = "Most requests the Lambda handles at once. -1 means no limit of its own. New AWS accounts are often too small to set this."
+  description = "Most requests the control plane's Lambda handles at once. -1 means no limit of its own. New AWS accounts are often too small to set this."
+}
+
+variable "data_max_concurrency" {
+  type        = number
+  default     = -1
+  description = "Most requests the Lambda for shared data handles at once. -1 means no limit of its own: shared data can then use up the concurrency that logins need. New AWS accounts are often too small to set this."
 }
 
 variable "allow_destroy" {

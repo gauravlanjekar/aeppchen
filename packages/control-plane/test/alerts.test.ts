@@ -22,11 +22,16 @@ test("an admin is reminded before the client secret expires, once a day at most"
   assert.deepEqual(logged(() => warnBeforeExpiry(undefined, new Date(Date.UTC(2027, 0, 1, 3, 2)))), []);
 });
 
+test("T-007 #11: a fault of the data service is logged after the words ALERT data:", () => {
+  assert.deepEqual(logged(() => alert("data", "x")), ["ALERT data: x"]);
+});
+
 test("Terraform listens for the words that are logged", () => {
   const terraform = readFileSync(new URL("../../../infra/terraform/alerts.tf", import.meta.url), "utf8");
   assert.ok(terraform.includes('pattern        = "\\"ALERT ${each.key}:\\""'));
-  for (const kind of ["login", "secret-expiry"] as const) {
+  for (const [kind, lambda] of [["login", "control_plane"], ["secret-expiry", "control_plane"], ["data", "data"]] as const) {
     assert.match(logged(() => alert(kind, "x"))[0]!, new RegExp(`^ALERT ${kind}:`));
-    assert.match(terraform, new RegExp(`^    ${kind} = \\{`, "m"));
+    // In the log of the Lambda that writes them.
+    assert.match(terraform, new RegExp(`^    ${kind} = \\{\\n +log_group += aws_cloudwatch_log_group\\.${lambda}\\.name$`, "m"));
   }
 });

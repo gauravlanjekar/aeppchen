@@ -21,7 +21,7 @@ function sameText(a, b) {
   return diff === 0;
 }
 
-// Returns the hex-encoded email, or null. The format is described in control-plane/src/tokens.ts.
+// Returns the hex-encoded person, unread, or null. The format is described in control-plane/src/tokens.ts.
 function verify(secret, token, kind, app, epoch) {
   const p = String(token || '').split('.');
   if (p.length !== 6 || p[0] !== kind || p[1] !== app || p[2] !== epoch) return null;
@@ -33,7 +33,7 @@ function redirect(location) {
   return {
     statusCode: 302,
     statusDescription: 'Found',
-    headers: { location: { value: location }, 'cache-control': { value: 'no-store' } },
+    headers: { location: { value: location }, 'cache-control': { value: 'no-store' }, 'referrer-policy': { value: 'no-referrer' } },
   };
 }
 
@@ -46,14 +46,30 @@ function retryPage() {
     headers: {
       'content-type': { value: 'text/html; charset=utf-8' },
       'cache-control': { value: 'no-store' },
+      'referrer-policy': { value: 'no-referrer' },
       refresh: { value: '3; url=/' },
     },
     body: '<!doctype html><title>Opening</title><p>Opening the app. This can take a few seconds.</p>',
   };
 }
 
+// The waiting page has the app's address, so the app's code could read a token left in it. Drop the token first.
+function sessionFailed(request) {
+  return request.querystring.t ? redirect('/_aeppchen/session') : retryPage();
+}
+
 function notFound() {
   return { statusCode: 404, statusDescription: 'Not Found', headers: { 'cache-control': { value: 'no-store' } } };
+}
+
+// A page's fetch cannot follow the redirect to the login, so data requests get an answer it can read.
+function signedOut() {
+  return {
+    statusCode: 401,
+    statusDescription: 'Unauthorized',
+    headers: { 'content-type': { value: 'application/json' }, 'cache-control': { value: 'private, no-store' } },
+    body: '{"error":"signed_out","message":"You are signed out. Reload the page to sign in again."}',
+  };
 }
 
 async function handler(event) {
@@ -67,6 +83,7 @@ async function handler(event) {
 
   const loginUrl = await kv.get('login_url');
   const login = redirect(loginUrl + '?app=' + app);
+  const isData = uri.indexOf('/_aeppchen/data/') === 0;
 
   // An unknown app gets the same answer as a private one, so names cannot be probed without signing in.
   // The secret is missing until the login page has been used once, which stores it.
@@ -74,19 +91,20 @@ async function handler(event) {
   let live;
   try {
     secret = await kv.get('session_secret');
+    if (!secret) throw new Error('empty secret'); // anyone can sign with it
     live = await kv.get('app:' + app);
   } catch (err) {
-    if (uri === '/_aeppchen/session') return retryPage();
-    return login;
+    if (uri === '/_aeppchen/session') return sessionFailed(request);
+    return isData ? signedOut() : login;
   }
   const version = live.split(' ')[0];
   const epoch = live.split(' ')[1];
 
   if (uri === '/_aeppchen/session') {
     const given = request.querystring.t;
-    const email = verify(secret, given && given.value, 'x', app, epoch);
-    if (!email) return retryPage();
-    const text = ['s', app, epoch, Math.floor(Date.now() / 1000) + SESSION_SECONDS, email].join('.');
+    const person = verify(secret, given && given.value, 'x2', app, epoch);
+    if (!person) return sessionFailed(request);
+    const text = ['s2', app, epoch, Math.floor(Date.now() / 1000) + SESSION_SECONDS, person].join('.');
     const response = redirect('/');
     response.cookies = {};
     response.cookies[COOKIE] = {
@@ -97,7 +115,8 @@ async function handler(event) {
   }
 
   const cookie = request.cookies[COOKIE];
-  if (!verify(secret, cookie && cookie.value, 's', app, epoch)) return login;
+  if (!verify(secret, cookie && cookie.value, 's2', app, epoch)) return isData ? signedOut() : login;
+  if (isData) return request; // the data Lambda checks the session again
   // Hosted libraries, the same for every app. The rest of /_aeppchen/ is reserved.
   if (uri.indexOf('/_aeppchen/lib/') === 0) {
     request.uri = uri.slice('/_aeppchen'.length);
