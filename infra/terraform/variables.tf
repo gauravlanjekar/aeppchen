@@ -90,6 +90,16 @@ variable "alert_monthly_usd" {
   description = "Monthly amount in US dollars for the cost alert."
 }
 
+variable "alert_data_requests_per_hour" {
+  type        = number
+  default     = 100000
+  description = "An email when apps ask for shared data more often than this in one hour. 100,000 is about 280 open apps that check every 10 seconds."
+  validation {
+    condition     = var.alert_data_requests_per_hour >= 1
+    error_message = "alert_data_requests_per_hour must be at least 1."
+  }
+}
+
 variable "max_concurrency" {
   type        = number
   default     = -1

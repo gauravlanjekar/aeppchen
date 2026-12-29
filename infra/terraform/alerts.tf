@@ -107,6 +107,23 @@ resource "aws_cloudwatch_metric_alarm" "throttled" {
   alarm_actions       = [aws_sns_topic.alerts[0].arn]
 }
 
+# A loop that asks too often needs little concurrency, so the throttle alarm does not see it, and the cost alert is hours late.
+resource "aws_cloudwatch_metric_alarm" "data_busy" {
+  count               = local.alerts
+  alarm_name          = "${var.name}-data-busy"
+  alarm_description   = "Apps in ${var.name} ask for shared data far more often than usual. This costs money. See docs/operations.md, Alerts."
+  namespace           = "AWS/Lambda"
+  metric_name         = "Invocations"
+  dimensions          = { FunctionName = aws_lambda_function.data.function_name }
+  statistic           = "Sum"
+  period              = 3600
+  evaluation_periods  = 1
+  comparison_operator = "GreaterThanThreshold"
+  threshold           = var.alert_data_requests_per_hour
+  treat_missing_data  = "notBreaching"
+  alarm_actions       = [aws_sns_topic.alerts[0].arn]
+}
+
 # ---- The job that runs every 5 minutes ----
 
 # AWS tries a failed run three times, so this is at least two failed runs in 15 minutes.
@@ -154,12 +171,18 @@ resource "aws_budgets_budget" "alert" {
   limit_unit   = "USD"
   time_unit    = "MONTHLY"
 
+  # AWS sends each of these once a month. The higher ones tell when costs keep rising after the first email.
   dynamic "notification" {
-    for_each = toset(["ACTUAL", "FORECASTED"])
+    for_each = [
+      { type = "ACTUAL", percent = 100 },
+      { type = "FORECASTED", percent = 100 },
+      { type = "ACTUAL", percent = 300 },
+      { type = "ACTUAL", percent = 1000 },
+    ]
     content {
-      notification_type          = notification.value
+      notification_type          = notification.value.type
       comparison_operator        = "GREATER_THAN"
-      threshold                  = 100
+      threshold                  = notification.value.percent
       threshold_type             = "PERCENTAGE"
       subscriber_email_addresses = [var.alert_email]
     }
