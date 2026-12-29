@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "esbuild src/lambda.ts --bundle --platform=node --target=node22 --format=cjs --minify --loader:.md=text --loader:.html=text --log-level=warning --outfile=dist/index.cjs"
+    "build": "esbuild src/lambda.ts --bundle --platform=node --target=node22 --format=cjs --minify --loader:.md=text --loader:.html=text --log-level=warning --outfile=dist/index.cjs && esbuild src/data-lambda.ts --bundle --platform=node --target=node22 --format=cjs --minify --log-level=warning --outfile=dist/data/index.cjs"
   },
   "dependencies": {
     "@aws-sdk/client-cloudfront-keyvaluestore": "^3.1197.0",

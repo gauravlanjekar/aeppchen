@@ -96,9 +96,8 @@ const listen = async (server: Server) => {
 /** Everything runs for real except S3, CloudFront and the company's login provider. */
 export async function start(limits: Partial<Limits> = {}) {
   const dynamo: Server = dynalite({ createTableMs: 0 });
-  const client = new DynamoDBClient({
-    endpoint: await listen(dynamo), region: "eu-central-1", credentials: { accessKeyId: "x", secretAccessKey: "y" },
-  });
+  const dynamoUrl = await listen(dynamo);
+  const client = new DynamoDBClient({ endpoint: dynamoUrl, region: "eu-central-1", credentials: { accessKeyId: "x", secretAccessKey: "y" } });
   await client.send(new CreateTableCommand({
     TableName: "aeppchen", BillingMode: "PAY_PER_REQUEST",
     AttributeDefinitions: ["pk", "sk", "ownerSub"].map((AttributeName) => ({ AttributeName, AttributeType: "S" as const })),
@@ -207,5 +206,5 @@ export async function start(limits: Partial<Limits> = {}) {
     return { api, request };
   };
 
-  return { base, db, dataHooks, dataSite, apps, kv, objects, edge, files, idp, view, stop };
+  return { base, dynamoUrl, db, dataHooks, dataSite, apps, kv, objects, edge, files, idp, view, stop };
 }

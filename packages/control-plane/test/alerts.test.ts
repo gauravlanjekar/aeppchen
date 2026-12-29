@@ -22,6 +22,10 @@ test("an admin is reminded before the client secret expires, once a day at most"
   assert.deepEqual(logged(() => warnBeforeExpiry(undefined, new Date(Date.UTC(2027, 0, 1, 3, 2)))), []);
 });
 
+test("T-007 #11: a fault of the data service is logged after the words ALERT data:", () => {
+  assert.deepEqual(logged(() => alert("data", "x")), ["ALERT data: x"]);
+});
+
 test("Terraform listens for the words that are logged", () => {
   const terraform = readFileSync(new URL("../../../infra/terraform/alerts.tf", import.meta.url), "utf8");
   assert.ok(terraform.includes('pattern        = "\\"ALERT ${each.key}:\\""'));

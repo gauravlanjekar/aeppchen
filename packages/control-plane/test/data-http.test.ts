@@ -1,8 +1,15 @@
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { existsSync } from "node:fs";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
 import { after, afterEach, before, describe, mock, test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
-import { GetCommand, TransactWriteCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
+import { fileURLToPath } from "node:url";
+import { format, promisify } from "node:util";
+import { GetCommand, PutCommand, TransactWriteCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
 import { Data } from "../src/data.ts";
 import { sha256, viewerToken } from "../src/tokens.ts";
 import { DATA_TABLE, start, transactionCancelled, VIEWER_SECRET, type DataRequest } from "./setup.ts";
@@ -205,6 +212,7 @@ describe("requests", () => {
   test("T-003 #1: a fault is 500 failed and says nothing about it", async () => {
     const app = await newApp();
     env.dataHooks.before = () => { throw new Error("secret-marker"); };
+    mock.method(console, "error", () => {}); // T-007 #11 checks the line
 
     const reply = await call(app, "");
 
@@ -612,5 +620,358 @@ describe("who may do what", () => {
     assertError(await put(app, randomUUID(), 0, {}), 503, "busy");
     mock.restoreAll();
     assert.deepEqual(await stored(app), nothingStored);
+  });
+});
+
+type Line = { level: string; text: string };
+
+/** Keeps what is written to the console, so that it can be searched. */
+function captureConsole() {
+  const lines: Line[] = [];
+  for (const level of ["log", "info", "warn", "error", "debug"] as const) {
+    mock.method(console, level, (...args: unknown[]) => { lines.push({ level, text: format(...args) }); });
+  }
+  return lines;
+}
+const errorsIn = (lines: Line[]) => lines.filter((l) => l.level === "error").map((l) => l.text);
+/** The lines of the service's own log, without their time. */
+const entriesIn = (lines: Line[]) => lines.map((l) => {
+  const { at, ...entry } = JSON.parse(l.text);
+  assert.equal(new Date(at).toISOString(), at);
+  return entry;
+});
+
+describe("logs", () => {
+  const MARKER = "s3cr3t-marker";
+
+  test("T-007 #11: each write logs one line, and reads log nothing", async () => {
+    const app = await newApp(), id = randomUUID();
+    const lines = captureConsole();
+
+    await put(app, id, 0, { title: MARKER });
+    await put(app, id, 0, { title: MARKER }); // repeated, stores nothing
+    await put(app, id, 1, { title: MARKER });
+    await call(app, "");
+    await call(app, "tasks");
+    await call(app, `tasks/${id}`);
+    await del(app, id, 2);
+
+    const entry = { app, by: ada.email, collection: "tasks", id };
+    assert.deepEqual(entriesIn(lines), [
+      { ...entry, action: "data_create", rev: 1 },
+      { ...entry, action: "data_create", rev: 1, repeated: true },
+      { ...entry, action: "data_change", rev: 2 },
+      { ...entry, action: "data_delete", rev: 3 },
+    ]);
+  });
+
+  test("T-007 #11: no output holds a record value or a cookie, and refusals are not errors", async () => {
+    const app = await newApp(), id = randomUUID(), broken = randomUUID();
+    await env.apps.setAccess(ada, app, "people", [bob.email]);
+    await env.db.send(new PutCommand({
+      TableName: DATA_TABLE,
+      Item: { pk: `APP#${app}`, sk: `REC#notes#${broken}`, rev: 1, data: `${MARKER} is not JSON`, bytes: 1, createdAt: "", createdBy: ada, changedAt: "", changedBy: ada },
+    }));
+    const data = { [MARKER]: MARKER };
+    const cookie = session(app);
+    const lines = captureConsole();
+
+    const replies = [
+      await put(app, id, 0, data, { cookie }),
+      await put(app, id, 7, data),
+      await put(app, id, 0, { other: MARKER }),
+      await put(app, id, 1, data, { who: bob }),
+      await put(app, id, 1, [MARKER]),
+      await call(app, `tasks/${id}`, { method: "PUT", body: `{"rev":0,"data":${MARKER}` }),
+      await call(app, "tasks", { cookie: MARKER }),
+    ];
+    assert.deepEqual(replies.map((r) => r.status), [201, 409, 409, 403, 400, 400, 401]);
+    assert.deepEqual(errorsIn(lines), []);
+
+    assert.equal((await call(app, `notes/${broken}`)).status, 500);
+    assert.equal((await call(app, "notes")).status, 500);
+    env.dataHooks.before = () => { throw new Error(MARKER); };
+    assert.equal((await put(app, id, 1, data)).status, 500);
+
+    assert.equal(errorsIn(lines).length, 3);
+    const output = lines.map((l) => l.text).join("\n");
+    assert.ok(!output.includes(MARKER), output);
+    assert.ok(!output.includes(cookie), output);
+  });
+
+  test("T-007 #11: a fault is one ALERT line with the step, the error's name and the AWS request ID", async () => {
+    const app = await newApp();
+    const fault = () => { throw Object.assign(new Error(MARKER), { name: "ValidationException", $metadata: { requestId: "req-1" } }); };
+    const steps: [string, (command: unknown) => boolean, () => ReturnType<typeof call>][] = [
+      ["limit", (c) => c instanceof UpdateCommand, () => call(app, "")],
+      ["read", (c) => c instanceof GetCommand, () => call(app, "")],
+      ["write", (c) => c instanceof TransactWriteCommand, () => put(app, randomUUID(), 0, {})],
+    ];
+    const lines = captureConsole();
+
+    for (const [step, fails, request] of steps) {
+      env.dataHooks.before = (command) => { if (fails(command)) fault(); };
+      lines.length = 0;
+
+      assertError(await request(), 500, "failed");
+      assert.deepEqual(errorsIn(lines), [`ALERT data: step=${step} error=ValidationException request=req-1`]);
+      const others = entriesIn(lines.filter((l) => l.level !== "error")).map((e) => e.action);
+      assert.deepEqual(others, step === "write" ? ["data_write_unsure"] : []);
+    }
+  });
+
+  test("T-007 #11: a write that ends as busy or as a fault is logged with the person and the path", async () => {
+    const app = await newApp(), id = randomUUID();
+    await put(app, id, 0, {});
+    const lines = captureConsole();
+    const unsure = { app, action: "data_write_unsure", by: ada.email, path: `${ROOT}tasks/${id}` };
+
+    env.dataHooks.before = (command) => {
+      if (command instanceof TransactWriteCommand) throw transactionCancelled("TransactionConflict", "None");
+    };
+    assertError(await put(app, id, 1, { n: MARKER }), 503, "busy");
+    assert.deepEqual(entriesIn(lines), [unsure]);
+
+    lines.length = 0;
+    env.dataHooks.before = (command) => { if (command instanceof TransactWriteCommand) throw new Error(MARKER); };
+    assertError(await del(app, id, 1), 500, "failed");
+    assert.deepEqual(entriesIn(lines.filter((l) => l.level === "log")), [unsure]);
+  });
+
+  test("T-007 #11: nothing is logged as unsure when the write was never started, or for a read", async () => {
+    const app = await newApp();
+    const lines = captureConsole();
+    env.dataHooks.before = () => { throw Object.assign(new Error(MARKER), { name: "ThrottlingException" }); };
+
+    assertError(await put(app, randomUUID(), 0, {}), 503, "busy"); // refused while counting the request
+    assertError(await call(app, ""), 503, "busy");
+
+    assert.deepEqual(lines, []);
+  });
+
+  test("T-007 #11: a fault while the app's record is read has the step app", async () => {
+    const app = await newApp();
+    const send = env.db.send.bind(env.db) as (command: any, options?: any) => Promise<any>;
+    mock.method(env.db, "send", async (command: any, options?: any) => {
+      if (command instanceof GetCommand && command.input.TableName === "aeppchen") throw new Error(MARKER);
+      return send(command, options);
+    });
+    const lines = captureConsole();
+
+    assertError(await call(app, ""), 500, "failed");
+    assert.deepEqual(lines, [{ level: "error", text: "ALERT data: step=app error=Error request=unknown" }]);
+  });
+
+  test("T-007 #13: only the first refusal by a limit is logged, per person, app, kind and minute", async () => {
+    const app = await newApp(), other = await newApp();
+    const strict = env.dataSite({ requestsPerMinute: 2, changesPerMinute: 1 });
+    mock.timers.enable({ apis: ["Date"], now: Math.floor(Date.now() / 60_000) * 60_000 + 1000 });
+    const lines = captureConsole();
+    const thrice = async (request: () => Promise<unknown>) => { for (let i = 0; i < 3; i++) await request(); };
+    const refusals = () => entriesIn(lines).filter((e) => e.action === "data_refused");
+    const refused = (name: string, by: string, kind = "read") => ({ app: name, action: "data_refused", by, code: "too_many_requests", kind });
+
+    await thrice(() => call(app, "", { on: strict }));
+    await thrice(() => call(app, "", { on: strict }));
+    assert.deepEqual(refusals(), [refused(app, ada.email)]);
+
+    await thrice(() => call(app, "", { on: strict, who: bob }));
+    await thrice(() => call(other, "", { on: strict }));
+    await thrice(() => put(app, randomUUID(), 0, {}, { on: strict }));
+    assert.deepEqual(refusals(), [refused(app, ada.email), refused(app, bob.email), refused(other, ada.email), refused(app, ada.email, "change")]);
+
+    mock.timers.tick(60_000);
+    await thrice(() => call(app, "", { on: strict }));
+    assert.equal(refusals().length, 5);
+    assert.deepEqual(errorsIn(lines), []);
+  });
+});
+
+describe("the data Lambda", () => {
+  /** Stands in for the parameter store. `value` undefined means that there is no secret. */
+  const store: { value?: string; refusal?: string; asked: string[] } = { asked: [] };
+  const answer = (request: IncomingMessage, response: ServerResponse) => {
+    store.asked.push(String(request.headers["x-amz-target"]));
+    const type = store.refusal ?? (store.value === undefined ? "ParameterNotFound" : undefined);
+    response.writeHead(type ? 400 : 200, { "content-type": "application/x-amz-json-1.1" });
+    response.end(JSON.stringify(type ? { __type: type, message: "refused" } : { Parameter: { Value: store.value } }));
+  };
+  const ssm = createServer(answer);
+  let variables: Record<string, string>;
+
+  before(async () => {
+    ssm.listen(0, "127.0.0.1");
+    await once(ssm, "listening");
+    variables = {
+      TABLE: "aeppchen", DATA_TABLE, APPS_DOMAIN: "apps.test", SECRETS_PREFIX: "/aeppchen", KMS_KEY: "key",
+      LIMITS: JSON.stringify({ recordKilobytes: 1000 }),
+      AWS_REGION: "eu-central-1", AWS_ACCESS_KEY_ID: "x", AWS_SECRET_ACCESS_KEY: "y",
+      AWS_ENDPOINT_URL_DYNAMODB: env.dynamoUrl, AWS_ENDPOINT_URL_SSM: `http://127.0.0.1:${(ssm.address() as AddressInfo).port}`,
+    };
+    Object.assign(process.env, variables);
+  });
+  after(() => { ssm.close(); ssm.closeAllConnections(); });
+  afterEach(() => { store.value = undefined; store.refusal = undefined; store.asked = []; });
+
+  /** A new instance of the Lambda, which remembers nothing. */
+  let instances = 0;
+  const coldStart = (): Promise<typeof import("../src/data-lambda.ts")> => import(`../src/data-lambda.ts?${++instances}`);
+
+  type Sent = { method?: string; path?: string; cookies?: string[]; headers?: Record<string, string>; body?: string };
+  /** What a function URL hands to the Lambda. It repeats the cookies in the headers. */
+  const event = ({ method = "GET", path = ROOT, cookies, headers = {}, body }: Sent = {}) => ({
+    version: "2.0", rawPath: path, rawQueryString: "", cookies, body, isBase64Encoded: false,
+    headers: { host: "data.lambda-url.test", ...(cookies && { cookie: cookies.join("; ") }), ...headers },
+    requestContext: { domainName: "data.lambda-url.test", http: { method } },
+  });
+  const ours = (token: string) => `__Host-aeppchen=${token}`;
+
+  test("T-007 #5: without a secret a session is 401, and it works as soon as the secret exists", async () => {
+    const app = await newApp();
+    const { handler } = await coldStart();
+    const signedIn = event({ cookies: [ours(session(app))] });
+
+    assert.equal((await handler(signedIn, {})).statusCode, 401);
+    store.value = VIEWER_SECRET;
+    assert.equal((await handler(signedIn, {})).statusCode, 200);
+
+    assert.deepEqual(store.asked, ["AmazonSSM.GetParameter", "AmazonSSM.GetParameter"]); // never created here
+  });
+
+  test("T-007 #11: a secret that cannot be read is a fault, with the request ID in the log", async () => {
+    const { handler } = await coldStart();
+    store.refusal = "AccessDeniedException";
+    const lines = captureConsole();
+
+    const reply = await handler(event({ cookies: [ours("a.b")] }), { awsRequestId: "run-1" });
+
+    assert.equal(reply.statusCode, 500);
+    assert.equal(lines.length, 1);
+    assert.match(lines[0]!.text, /^ALERT data: step=session error=AccessDeniedException request=(?!unknown)\S+$/);
+  });
+
+  test("T-007 #11: a fault of our own carries the ID of the Lambda's run", async () => {
+    const app = await newApp(), broken = randomUUID();
+    const { handler } = await coldStart();
+    store.value = VIEWER_SECRET;
+    await env.db.send(new PutCommand({ TableName: DATA_TABLE, Item: { pk: `APP#${app}`, sk: `REC#tasks#${broken}`, rev: 1, data: "{" } }));
+    const lines = captureConsole();
+
+    await handler(event({ path: `${ROOT}tasks/${broken}`, cookies: [ours(session(app))] }), { awsRequestId: "run-2" });
+
+    assert.deepEqual(errorsIn(lines), ["ALERT data: step=read error=Error request=run-2"]);
+  });
+
+  const unreadable: [string, Sent][] = [
+    ["a control character in another cookie", { cookies: ["other=\u0000"] }], // Node refuses only NUL, CR and LF
+    ["a letter above U+00FF in another cookie", { cookies: ["other=\u2000"] }],
+    ["a non-ASCII letter in another cookie", { cookies: ["other=é"] }],
+    ["a GET with a body", { body: "text" }],
+    ["a line break in a header that is not used", { headers: { "x-other": "a\nALERT data: forged" } }],
+  ];
+  for (const [name, sent] of unreadable) {
+    test(`T-007 #11: ${name} does not make the adapter log the session`, async () => {
+      const app = await newApp();
+      const { handler } = await coldStart();
+      store.value = VIEWER_SECRET;
+      const lines = captureConsole();
+
+      const reply = await handler(event({ ...sent, cookies: [...(sent.cookies ?? []), ours(session(app))] }), {});
+
+      assert.equal(reply.statusCode, 200);
+      assert.deepEqual(lines, []);
+    });
+  }
+
+  test("T-007 #11: our own cookie with a strange character is dropped, not logged", async () => {
+    const { handler } = await coldStart();
+    store.value = VIEWER_SECRET;
+    const lines = captureConsole();
+
+    const reply = await handler(event({ cookies: [ours("marker\u0000")] }), {});
+
+    assert.equal(reply.statusCode, 401);
+    assert.deepEqual(lines, []);
+  });
+
+  test("T-007 #5: without our cookie the secret is not even asked for", async () => {
+    const { handler } = await coldStart();
+
+    assert.equal((await handler(event({ cookies: ["other=x"] }), {})).statusCode, 401);
+    assert.equal((await handler(event(), {})).statusCode, 401);
+
+    assert.deepEqual(store.asked, []);
+  });
+
+  test("the secret is the parameter viewer-secret under SECRETS_PREFIX, decrypted", async () => {
+    const { handler } = await coldStart();
+    const asked: unknown[] = [];
+    ssm.prependListener("request", (request) => {
+      let body = "";
+      request.on("data", (part) => { body += part; }).on("end", () => asked.push(JSON.parse(body)));
+    });
+    store.value = VIEWER_SECRET;
+
+    await handler(event({ cookies: [ours("a.b")] }), {});
+    ssm.removeAllListeners("request").on("request", answer);
+
+    assert.deepEqual(asked, [{ Name: "/aeppchen/viewer-secret", WithDecryption: true }]);
+  });
+
+  test("a configured record limit is capped at 350 KB, since DynamoDB items end at 400 KB", async () => {
+    const app = await newApp();
+    const { handler } = await coldStart(); // LIMITS asks for 1000
+    store.value = VIEWER_SECRET;
+    const send = (bytes: number) => handler(event({
+      method: "PUT", path: `${ROOT}tasks/${randomUUID()}`, cookies: [ours(session(app))],
+      headers: { origin: originOf(app), "content-type": "application/json" }, body: "x".repeat(bytes),
+    }), {});
+    const most = 6 * 350 * 1024 + 1024;
+
+    assert.equal((await send(most)).statusCode, 400); // read, and found not to be JSON
+    assert.equal((await send(most + 1)).statusCode, 413);
+  });
+
+  test("a body that the function URL hands over as base64 is decoded before it is parsed", async () => {
+    const app = await newApp();
+    const { handler } = await coldStart();
+    store.value = VIEWER_SECRET;
+
+    // A transaction cannot run here (dynalite), so the body is one that is refused after it was read.
+    const reply = await handler({
+      ...event({
+        method: "PUT", path: `${ROOT}tasks/${randomUUID()}`, cookies: [ours(session(app))],
+        headers: { origin: originOf(app), "content-type": "application/json" },
+        body: Buffer.from(JSON.stringify({ rev: -1, data: {} })).toString("base64"),
+      }),
+      isBase64Encoded: true,
+    }, {});
+
+    assert.deepEqual([reply.statusCode, JSON.parse(reply.body).message], [400, "That is not a valid revision."]);
+  });
+
+  test("the request limits come from LIMITS", async () => {
+    const app = await newApp();
+    process.env.LIMITS = JSON.stringify({ requestsPerMinute: 1 });
+    const { handler } = await coldStart().finally(() => { process.env.LIMITS = variables.LIMITS; });
+    store.value = VIEWER_SECRET;
+    mock.timers.enable({ apis: ["Date"], now: Math.floor(Date.now() / 60_000) * 60_000 + 1000 });
+    mock.method(console, "log", () => {}); // the line of the first refusal
+    const read = () => handler(event({ cookies: [ours(session(app))] }), {});
+
+    assert.equal((await read()).statusCode, 200);
+    assert.equal((await read()).statusCode, 429);
+  });
+
+  test("T-007 #12: the build makes both files, and the data Lambda's starts and answers 401 without a cookie", async () => {
+    const built = (path: string) => fileURLToPath(new URL(`../dist/${path}`, import.meta.url));
+    assert.ok(existsSync(built("index.cjs")));
+    const script = "require(process.argv[1]).handler(JSON.parse(process.argv[2]), {}).then((reply) => process.stdout.write(JSON.stringify(reply)));";
+
+    const { stdout, stderr } = await promisify(execFile)(
+      process.execPath, ["-e", script, built("data/index.cjs"), JSON.stringify(event())], { env: { ...variables }, timeout: 20_000 });
+
+    const reply = JSON.parse(stdout);
+    assert.deepEqual([reply.statusCode, JSON.parse(reply.body).error, stderr], [401, "signed_out", ""]);
   });
 });
