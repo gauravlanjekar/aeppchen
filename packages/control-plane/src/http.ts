@@ -4,12 +4,12 @@ import { deleteCookie, getCookie, setCookie } from "hono/cookie";
 import { cors } from "hono/cors";
 import { html } from "hono/html";
 import { adminPages } from "./admin.ts";
-import { APP_NAME, Refused, type Apps, type User } from "./apps.ts";
+import { APP_NAME, dataWriters, Refused, type App, type Apps, type User } from "./apps.ts";
 import type { GrantRef, Grants, RefreshRef } from "./grants.ts";
 import { alert } from "./alerts.ts";
 import { SetupProblem, SignInRefused, type Oidc, type Pending } from "./oidc.ts";
 import { seal, sha256, unseal, viewerToken } from "./tokens.ts";
-import { mcpHandler, type Guide } from "./tools.ts";
+import { mcpHandler, type Guide, type ToolPage } from "./tools.ts";
 
 const HOUR = 3600;
 const DAY = 24 * HOUR;
@@ -17,7 +17,10 @@ const CODE_SECONDS = 60;
 const CONSENT_SECONDS = 300;
 
 type OAuthRequest = Partial<Record<"client_id" | "redirect_uri" | "response_type" | "code_challenge" | "code_challenge_method" | "state" | "resource", string>>;
-type Next = { type: "admin" } | { type: "view" | "share" | "export"; app: string } | { type: "connect"; request: OAuthRequest };
+type Next = { type: "admin" } | { type: "view" | ToolPage; app: string } | { type: "connect"; request: OAuthRequest };
+/** The pages whose button does something. Each has its own type of token, so one cannot be used for the other. */
+type ConfirmPage = Exclude<ToolPage, "export">;
+type Confirmation = { user: User; app: string; rev: number };
 type Consent = { id: string; request: OAuthRequest; ref: GrantRef };
 type Code = { ref: GrantRef; uri: string; challenge: string; client: string };
 
@@ -112,7 +115,7 @@ export function createHttp(deps: {
 <p>Signed in as <b>${user.email}</b>.</p>
 <p>Allow <b>${new URL(request.redirect_uri!).host}</b> to act as you in Aeppchen?</p>
 <p>For the apps you own, it can:</p>
-<ul><li>read all files and data, including earlier versions</li><li>publish, change and roll back apps</li><li>choose who can open them (you confirm it yourself when that is the whole company)</li><li>take them offline and delete them</li></ul>
+<ul><li>read all files, including earlier versions</li><li>publish, change and roll back apps</li><li>choose who can open them (you confirm it yourself when that is the whole company)</li><li>choose who can change their shared data (you confirm it yourself when that is everyone who can open them)</li><li>take them offline and delete them</li></ul>
 <p>It can also create new apps.</p>
 <form method="post" action="/authorize"><input type="hidden" name="grant" value="${grant}"><button>Allow</button></form>
 <p>If you did not start this from Claude, close this page.</p>`));
@@ -198,32 +201,69 @@ export function createHttp(deps: {
     message: (c, title, text, status) => c.html(page(title, html`<p>${text}</p><p><a href="/admin">Go to the admin page</a></p>`), status),
   });
 
-  // ---- What an assistant can prepare but not do: opening an app to the whole company, and downloading a copy ----
+  // ---- What an assistant can prepare but not do: opening an app or its data to more people, and downloading a copy ----
 
-  for (const type of ["share", "export"] as const) http.get(`/${type}`, (c) => {
+  for (const type of ["share", "share-data", "export"] as const) http.get(`/${type}`, (c) => {
     const app = c.req.query("app") ?? "";
     if (!APP_NAME.test(app)) return c.html(page("Unknown app", ""), 400);
     return signIn(c, { type, app });
   });
 
+  /** The end of a confirmation page. The button works only for this user, app and state of the app. */
+  const confirmButton = (type: ConfirmPage, user: User, app: App, label: string) => {
+    const confirmation: Confirmation = { user, app: app.name, rev: app.rev };
+    return html`<p><a href="${viewUrl(app.name)}" target="_blank" rel="noopener noreferrer">Look at the app first</a></p>
+<form method="post" action="/${type}"><input type="hidden" name="confirm" value="${seal(secret, type, confirmation, CONSENT_SECONDS)}"><button>${label}</button></form>
+<p>If you did not ask for this, close this page. Nothing has changed.</p>`;
+  };
+
+  /** What the button of a confirmation page does. */
+  const onConfirm = (type: ConfirmPage, expired: string, apply: (c: Context, confirmed: Confirmation) => Promise<Response>) =>
+    http.post(`/${type}`, async (c) => {
+      const confirmed = unseal<Confirmation>(secret, type, (await c.req.parseBody()).confirm);
+      if (!confirmed) return c.html(page(expired, html`<p>This page has expired. Open the link again.</p>`), 400);
+      return apply(c, confirmed);
+    });
+
   async function askToShare(c: Context, user: User, name: string) {
     const { app } = await apps.details(user, name); // refuses everyone but the owner
     if (app.audience === "company") return c.html(page("Already shared", html`<p>Everyone in the company can open <b>${name}</b>.</p>`));
-    const confirm = seal(secret, "share", { user, app: name, rev: app.rev }, CONSENT_SECONDS);
     return c.html(page("Share with the whole company?", html`
 <p>Signed in as <b>${user.email}</b>.</p>
 <p>All employees will be able to open <b>${name}</b> and read <b>all</b> of its data, including data the page does not show. Later versions are shared too.</p>
-<p><a href="${viewUrl(name)}" target="_blank" rel="noopener noreferrer">Look at the app first</a></p>
-<form method="post" action="/share"><input type="hidden" name="confirm" value="${confirm}"><button>Share with everyone</button></form>
-<p>If you did not ask for this, close this page. Nothing has changed.</p>`));
+<p>${dataWriters(app) === "everyone"
+  ? html`They will also be able to <b>change and delete</b> its shared data. Their changes and deletions cannot be undone.`
+  : "They will not be able to change its shared data. Only you can."}</p>
+${confirmButton("share", user, app, "Share with everyone")}`));
   }
 
-  http.post("/share", async (c) => {
-    const confirmed = unseal<{ user: User; app: string; rev: number }>(secret, "share", (await c.req.parseBody()).confirm);
-    if (!confirmed) return c.html(page("Not shared", html`<p>This page has expired. Open the link again.</p>`), 400);
-    const { user, app, rev } = confirmed;
+  onConfirm("share", "Not shared", async (c, { user, app, rev }) => {
     await apps.setAccess(user, app, "company", [], rev);
     return c.html(page("Shared", html`<p>Everyone in the company can now open <a href="${viewUrl(app)}">${app}</a>.</p>`));
+  });
+
+  const openers = (app: App) =>
+    app.audience === "company" ? "everyone in the company"
+    : app.audience === "people" ? `you and the people you invited (${app.people.length})`
+    : "only you";
+  const whoCanOpen = (app: App) => `${app.live && !app.offline ? "Right now" : "Once it is online"}, ${openers(app)} can open it.`;
+
+  async function askToShareData(c: Context, user: User, name: string) {
+    const { app } = await apps.details(user, name); // refuses everyone but the owner
+    if (dataWriters(app) === "everyone") {
+      return c.html(page("Already allowed", html`<p>Everyone who can open <b>${name}</b> can change its shared data.</p>`));
+    }
+    return c.html(page("Let everyone change the data?", html`
+<p>Signed in as <b>${user.email}</b>.</p>
+<p>Everyone who can open <b>${name}</b>, <b>including people invited later</b>, will be able to add, change and delete <b>all</b> records in its shared data.</p>
+<p>Their changes and deletions cannot be undone. You can let only yourself change it again at any time: ask Claude.</p>
+<p>${whoCanOpen(app)}</p>
+${confirmButton("share-data", user, app, "Let everyone change the data")}`));
+  }
+
+  onConfirm("share-data", "Not changed", async (c, { user, app, rev }) => {
+    await apps.setDataAccess(user, app, "everyone", rev);
+    return c.html(page("Changed", html`<p>Everyone who can open <a href="${viewUrl(app)}">${app}</a> can now change and delete its shared data.</p>`));
   });
 
   http.get("/login", (c) => {
@@ -256,11 +296,13 @@ export function createHttp(deps: {
     await apps.remember(user);
     const { next } = login!;
     if (next.type === "share") return askToShare(c, user, next.app);
+    if (next.type === "share-data") return askToShareData(c, user, next.app);
     if (next.type === "export") {
       const link = await apps.export(user, next.app); // refuses everyone but the owner
       return c.html(page("Your copy is ready", html`
 <p><a href="${link}">Download ${next.app}.zip</a></p>
-<p>The link works for 5 minutes. The file holds the app, all of its data and the libraries it uses. The README inside says how to run it.</p>
+<p>The link works for 5 minutes. The file holds the app, the data files published with it and the libraries it uses. The README inside says how to run it.</p>
+<p><b>Shared data is not included:</b> what people saved while using the app is not in the file.</p>
 <p><b>The copy has no login.</b> Take care where you put it.</p>`));
     }
     if (next.type === "admin") return finishAdminLogin(c, user);

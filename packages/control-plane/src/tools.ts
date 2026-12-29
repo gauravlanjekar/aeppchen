@@ -1,7 +1,7 @@
 import { createMcpHandler, McpServer, type CallToolResult } from "@modelcontextprotocol/server";
 import { memorySkillFiles, SkillsExtension } from "@modelcontextprotocol/server/ext/skills";
 import { z } from "zod";
-import { APP_NAME, ConfirmFirst, invitation, Refused, UNDO_DAYS, type App, type Apps, type FileInput, type User, type Version } from "./apps.ts";
+import { APP_NAME, ConfirmFirst, dataWriters, invitation, Refused, UNDO_DAYS, type App, type Apps, type FileInput, type User, type Version } from "./apps.ts";
 import project from "../../../package.json" with { type: "json" };
 import libraries from "../../libraries/libraries.json" with { type: "json" };
 import { isText } from "./aws.ts";
@@ -58,7 +58,10 @@ export const warnings = (sent: FileInput[]) => sent.filter((f) => isText(f.path)
 
 const reply = (data: object): CallToolResult => ({ content: [{ type: "text", text: JSON.stringify(data, null, 2) }] });
 
-function buildServer(apps: Apps, user: User, viewUrl: (app: string) => string, pageUrl: (page: "share" | "export", app: string) => string, guide: Guide, skills: SkillsExtension) {
+/** A page of Aeppchen where the user does what a tool cannot. */
+export type ToolPage = "share" | "share-data" | "export";
+
+function buildServer(apps: Apps, user: User, viewUrl: (app: string) => string, pageUrl: (page: ToolPage, app: string) => string, guide: Guide, skills: SkillsExtension) {
   const server = new McpServer({ name: "aeppchen", version: project.version }, {
     instructions: "Hosts small internal web apps behind company login. Call get_started before building a new app or converting an artifact.",
     extensions: [skills],
@@ -84,12 +87,24 @@ function buildServer(apps: Apps, user: User, viewUrl: (app: string) => string, p
     status: a.deleteAfter ? "deleted" : a.offline ? "offline" : a.live ? "online" : "not published",
     ...(a.offline && { taken_offline_by: a.offline.by }), ...(a.deleteAfter && { files_erased_after: a.deleteAfter }),
     live_version: a.live ?? null,
-    owner: a.owner.email, audience: a.audience, people: a.people.map((p) => p.email),
+    owner: a.owner.email, audience: a.audience, people: a.people.map((p) => p.email), who_can_change_data: dataWriters(a),
     // Invitations stop working after 30 days. Setting the same list again renews them.
     not_opened_yet: a.people.filter((p) => invitation(a, p) === "waiting").map((p) => p.email),
     invitation_expired: a.people.filter((p) => invitation(a, p) === "expired").map((p) => p.email),
   });
   const live = (r: { app: App; version: Version }) => ({ ...describe(r.app), live_files: r.version.files });
+  /** For changes that may need the user's own click: then answers with the page for it instead. */
+  const unlessConfirmFirst = async (name: string, page: ToolPage, work: () => Promise<App>) => {
+    try {
+      return reply(describe(await work()));
+    } catch (err) {
+      if (!(err instanceof ConfirmFirst)) throw err;
+      return reply({
+        app: name, changed: false, confirm_at: pageUrl(page, name),
+        next: "Nothing has changed yet. Give the user this link: they must open it, sign in and confirm themselves.",
+      });
+    }
+  };
 
   server.registerTool("get_started", {
     description:
@@ -114,7 +129,7 @@ function buildServer(apps: Apps, user: User, viewUrl: (app: string) => string, p
   }, () => run(async () => reply({ signed_in_as: user.email, apps: (await apps.list(user)).map(describe) })));
 
   server.registerTool("get_app", {
-    description: "Show an app's address, who can open it, and its 20 latest versions.",
+    description: "Show an app's address, who can open it, who can change its shared data, and its 20 latest versions.",
     inputSchema: z.object({ app }), annotations: { readOnlyHint: true },
   }, ({ app }) => run(async () => {
     const found = await apps.details(user, app);
@@ -167,7 +182,7 @@ function buildServer(apps: Apps, user: User, viewUrl: (app: string) => string, p
   server.registerTool("export_app", {
     description:
       "Get a link where the owner downloads the live app as a zip file, with its libraries and instructions to run it without " +
-      "Aeppchen. To read files yourself, use get_source.",
+      "Aeppchen. To read files yourself, use get_source. Shared data (what people saved while using the app) is not in the file.",
     inputSchema: z.object({ app }),
   }, ({ app }) => run(async () => {
     await apps.source(user, app); // refuses early if there is nothing to export
@@ -184,19 +199,20 @@ function buildServer(apps: Apps, user: User, viewUrl: (app: string) => string, p
       "Choose who can open an app: private (only the owner), people (the owner and the listed sign-in names) or company " +
       "(all employees, but not guests of the company directory). Guests can only open apps they are invited to by name. " +
       "An invitation that is not used within 30 days expires. The list replaces the old one and takes effect within " +
-      "seconds. Only do this when the user asked for it. For company, you get a link where the user must confirm.",
+      "seconds. Only do this when the user asked for it. For company, you get a link where the user must confirm. " +
+      "If who_can_change_data is everyone, the people you add can also change and delete its shared data. Tell the user before adding them.",
     inputSchema: z.object({ app, audience: z.enum(["private", "people", "company"]), people: z.array(z.string().email().max(200)).max(200).default([]) }),
-  }, ({ app, audience, people }) => change(async () => {
-    try {
-      return reply(describe(await apps.setAccess(user, app, audience, people)));
-    } catch (err) {
-      if (!(err instanceof ConfirmFirst)) throw err;
-      return reply({
-        app, changed: false, confirm_at: pageUrl("share", app),
-        next: "Nothing has changed yet. Give the user this link: they must open it, sign in and confirm themselves.",
-      });
-    }
-  }));
+  }, ({ app, audience, people }) => change(() => unlessConfirmFirst(app, "share", () => apps.setAccess(user, app, audience, people))));
+
+  server.registerTool("set_data_access", {
+    description:
+      "Choose who can change and delete an app's shared data: owner (only the owner) or everyone (everyone who can open " +
+      "the app, including invited people and people invited later). Shared data is what an app saves through Aeppchen's " +
+      "data service. It is not the app's files and not what a visitor's browser keeps: this setting does not make those " +
+      "shared or editable. Changed and deleted records cannot be brought back. " +
+      "Only do this when the user asked for it. For everyone, you get a link where the user must confirm.",
+    inputSchema: z.object({ app, who_can_change: z.enum(["owner", "everyone"]) }),
+  }, ({ app, who_can_change }) => change(() => unlessConfirmFirst(app, "share-data", () => apps.setDataAccess(user, app, who_can_change))));
 
   server.registerTool("set_online", {
     description:

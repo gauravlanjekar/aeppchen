@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { createHmac } from "node:crypto";
+import { createHmac, randomUUID } from "node:crypto";
 import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { createRequire } from "node:module";
@@ -482,6 +482,193 @@ test("only the owner's own click opens an app to the whole company", async () =>
   await olivia.call("set_access", { app: "wide", audience: "private" });
   assert.equal((await post("/share", { confirm: used })).status, 403, "a used confirmation cannot be repeated");
   assert.equal((await openAs("wide", "ben")).status, 403);
+});
+
+const dataLink = (app: string) => `${env.base}/share-data?app=${app}`;
+const dataConfirmPage = async (app: string, as = "olivia") => (await companyLogin(dataLink(app), as)).text();
+const allowEveryone = async (app: string) => {
+  const res = await post("/share-data", { confirm: confirmField(await dataConfirmPage(app))! });
+  assert.equal(res.status, 200);
+};
+const writersOf = async (app: string) => (await olivia.call("get_app", { app })).who_can_change_data;
+const adminCookie = () => `__Host-admin=${seal(SECRET, "admin", { sub: "oid-ada", email: "ada@example.com", guest: false }, 600)}`;
+/** Creates one record through the data API, as the app in a browser would. */
+const writer = (app: string, session: string) => {
+  const site = env.dataSite();
+  return async () => {
+    const id = randomUUID();
+    const body = JSON.stringify({ rev: 0, data: { title: "Order more apples" } });
+    const headers = { origin: `https://${app}.apps.test`, "content-type": "application/json", "x-amz-content-sha256": sha256(body) };
+    return (await site.request(app, `${DATA}/${id}`, { method: "PUT", cookie: session, headers, body })).status;
+  };
+};
+
+test("T-004 #1: a change of who can change data works on the next request and ends no session", async () => {
+  await olivia.call("deploy", { app: "team-list", files: index() });
+  await olivia.call("set_access", { app: "team-list", audience: "people", people: ["asha@example.com"] });
+  const session = await sessionFor("team-list", "asha");
+  const write = writer("team-list", session);
+  assert.equal(await write(), 403);
+
+  await allowEveryone("team-list");
+  assert.equal(await write(), 201);
+  assert.equal(await writersOf("team-list"), "everyone");
+
+  const back = await olivia.call("set_data_access", { app: "team-list", who_can_change: "owner" });
+  assert.equal(back.who_can_change_data, "owner");
+  assert.equal(await write(), 403);
+  assert.equal((await env.view("team-list", "/", session)).status, 200);
+
+  const history = await (await get(`${env.base}/admin/app?name=team-list`, adminCookie())).text();
+  assert.match(history, /shared data: only the owner[\s\S]*shared data: everyone who can open it/);
+});
+
+test("T-004 #1: asking for everyone through the tool changes nothing, whoever can open the app", async () => {
+  await olivia.call("deploy", { app: "ask-first", files: index() });
+  for (const audience of ["private", "people", "company"]) {
+    if (audience === "company") await shareWithCompany("ask-first", "olivia");
+    else await olivia.call("set_access", { app: "ask-first", audience, people: audience === "people" ? ["asha@example.com"] : [] });
+
+    const asked = await olivia.call("set_data_access", { app: "ask-first", who_can_change: "everyone" });
+
+    assert.deepEqual([asked.changed, asked.confirm_at], [false, dataLink("ask-first")], audience);
+    assert.equal(await writersOf("ask-first"), "owner", audience);
+  }
+});
+
+test("T-004 #2: an unknown value is refused, and every try counts towards the changes per hour", async () => {
+  await olivia.call("deploy", { app: "counted", files: index() });
+  assert.ok((await olivia.call("set_data_access", { app: "counted", who_can_change: "anyone" })).error);
+  assert.equal(await writersOf("counted"), "owner");
+
+  const hour = Math.floor(Date.now() / 3600_000);
+  const changes = async () => (await env.db.send(new GetCommand({ TableName: "aeppchen", Key: { pk: "USER#oid-olivia", sk: `CHANGES#${hour}` } }))).Item!.changes;
+  const before = await changes();
+  await olivia.call("set_data_access", { app: "counted", who_can_change: "owner" });
+  await olivia.call("set_data_access", { app: "counted", who_can_change: "everyone" });
+  assert.equal(await changes(), before + 2);
+});
+
+test("T-004 #4: the pages say the truth about shared data", async () => {
+  await olivia.call("deploy", { app: "truthful", files: index() });
+  const sharePage = async () => (await companyLogin(`${env.base}/share?app=truthful`, "olivia")).text();
+  assert.match(await sharePage(), /will not be able to change its shared data/);
+  await allowEveryone("truthful");
+  assert.match(await sharePage(), /also be able to <b>change and delete<\/b> its shared data\. Their changes and deletions cannot be undone\./);
+
+  const download = await (await companyLogin(`${env.base}/export?app=truthful`, "olivia")).text();
+  assert.match(download, /Shared data is not included/);
+  assert.ok(!download.includes("all of its data"));
+
+  const registered: any = await (await fetch(`${env.base}/register`, { method: "POST", body: JSON.stringify({ redirect_uris: [CALLBACK] }) })).json();
+  const request = { client_id: registered.client_id, redirect_uri: CALLBACK, response_type: "code", code_challenge: "c", code_challenge_method: "S256" };
+  const consent = await companyLogin(`${env.base}/authorize?${new URLSearchParams(request)}`, "olivia");
+  const connect = await consent.text();
+  assert.match(connect, /choose who can change their shared data/);
+  assert.match(connect, /<li>read all files, including earlier versions<\/li>/);
+});
+
+test("T-004 #9: only the signed-in owner gets the page that lets everyone change data", async () => {
+  await olivia.call("deploy", { app: "owners-page", files: index() });
+  const signedOut = await get(dataLink("owners-page"));
+  assert.equal(signedOut.status, 302);
+  assert.equal(confirmField(await signedOut.text()), undefined);
+  const other = await companyLogin(dataLink("owners-page"), "ben");
+  assert.equal(other.status, 403);
+  assert.equal(confirmField(await other.text()), undefined);
+
+  const token = confirmField(await dataConfirmPage("owners-page"))!;
+  const { user, app, rev } = unseal<any>(SECRET, "share-data", token)!;
+  assert.deepEqual([user.sub, app, typeof rev], ["oid-olivia", "owners-page", "number"]);
+});
+
+test("T-004 #9: a confirmation of one kind, an expired one or an old one is refused", async () => {
+  await olivia.call("deploy", { app: "mix-up", files: index() });
+  const dataToken = confirmField(await dataConfirmPage("mix-up"))!;
+  const shareToken = confirmField(await (await companyLogin(`${env.base}/share?app=mix-up`, "olivia")).text())!;
+  const expired = seal(SECRET, "share-data", unsealIgnoringTime(dataToken), -1);
+
+  assert.equal((await post("/share-data", { confirm: shareToken })).status, 400, "a share token");
+  assert.equal((await post("/share", { confirm: dataToken })).status, 400, "a share-data token");
+  assert.equal((await post("/share-data", { confirm: expired })).status, 400, "expired");
+  await olivia.call("set_access", { app: "mix-up", audience: "people", people: ["asha@example.com"] });
+  assert.equal((await post("/share-data", { confirm: dataToken })).status, 403, "the app changed after the page was shown");
+
+  const found = await olivia.call("get_app", { app: "mix-up" });
+  assert.deepEqual([found.who_can_change_data, found.audience], ["owner", "people"]);
+});
+
+test("T-004 #9: a confirmation button lasts 5 minutes, and no other site can frame its page", async () => {
+  await olivia.call("deploy", { app: "short-lived", files: index() });
+  for (const type of ["share", "share-data"]) {
+    const res = await companyLogin(`${env.base}/${type}?app=short-lived`, "olivia");
+    assert.match(res.headers.get("content-security-policy")!, /frame-ancestors 'none'/, type);
+    const body = confirmField(await res.text())!.split(".")[0]!;
+    const left = JSON.parse(Buffer.from(body, "base64url").toString()).exp - Date.now() / 1000;
+    assert.ok(left > 240 && left <= 300, `${type}: ${left} seconds left`);
+  }
+});
+
+test("T-004 #10: the page says who can change the data, for how long, and that it cannot be undone", async () => {
+  await olivia.call("deploy", { app: "warned", files: index() });
+  const body = await dataConfirmPage("warned");
+  assert.match(body, /Everyone who can open <b>warned<\/b>, <b>including people invited later<\/b>, will be able to add, change and delete <b>all<\/b> records/);
+  assert.match(body, /Their changes and deletions cannot be undone\. You can let only yourself change it again at any time: ask Claude\./);
+});
+
+test("T-004 #10: the page says who can open the app, now or once it is online", async () => {
+  await olivia.call("deploy", { app: "openers", files: index() });
+  assert.match(await dataConfirmPage("openers"), /Right now, only you can open it\./);
+  await olivia.call("set_access", { app: "openers", audience: "people", people: ["asha@example.com", "ben@example.com"] });
+  assert.match(await dataConfirmPage("openers"), /Right now, you and the people you invited \(2\) can open it\./);
+  await olivia.call("set_online", { app: "openers", online: false });
+  assert.match(await dataConfirmPage("openers"), /Once it is online, you and the people you invited \(2\) can open it\./);
+  await olivia.call("add_files", { app: "openers-draft", files: index() });
+  assert.match(await dataConfirmPage("openers-draft"), /Once it is online, only you can open it\./);
+});
+
+test("T-004 #9: a used or old confirmation is refused, also when it is already wide open", async () => {
+  await olivia.call("deploy", { app: "once", files: index() });
+  for (const type of ["share", "share-data"]) {
+    const link = `${env.base}/${type}?app=once`;
+    const old = confirmField(await (await companyLogin(link, "olivia")).text())!;
+    const used = confirmField(await (await companyLogin(link, "olivia")).text())!;
+    assert.equal((await post(`/${type}`, { confirm: used })).status, 200, type);
+
+    assert.equal((await post(`/${type}`, { confirm: used })).status, 403, `${type}: used`);
+    assert.equal((await post(`/${type}`, { confirm: old })).status, 403, `${type}: old`);
+  }
+  assert.match((await dataConfirmPage("once")), /Already allowed[\s\S]*Everyone who can open <b>once<\/b> can change its shared data\./);
+});
+
+test("T-004 #3: the admin sees who can change shared data, and that a new owner starts alone", async () => {
+  await olivia.call("deploy", { app: "moved", files: index() });
+  const url = `${env.base}/admin/app?name=moved`;
+  const load = async () => (await get(url, adminCookie())).text();
+  assert.match(await load(), /Only the owner can change shared data/);
+  assert.match(await load(), /Only the new owner can then change its shared data, until they decide otherwise\./);
+  await allowEveryone("moved");
+  assert.match(await load(), /Everyone who can open it can change shared data/);
+
+  await openAs("moved", "ben"); // signs in, so the admin can choose ben
+  const ticket = (await load()).match(/name="ticket" value="([^"]+)"/)![1]!;
+  const moved = await fetch(url, {
+    method: "POST", body: new URLSearchParams({ ticket, action: "owner", email: "ben@example.com" }), headers: { cookie: adminCookie() }, redirect: "manual",
+  });
+
+  assert.equal(moved.status, 303);
+  const after = await load();
+  assert.match(after, /Only the owner can change shared data/);
+  assert.match(after, /to ben@example\.com\. Only the new owner can now change its shared data/);
+});
+
+test("T-004 #4: the tools say what shared data is, what it is not and who inviting lets change it", async () => {
+  const { tools } = await olivia.client.listTools();
+  const described = (name: string) => tools.find((t) => t.name === name)!.description!;
+  assert.match(described("set_data_access"), /saves through Aeppchen's data service\. It is not the app's files and not what a visitor's browser keeps/);
+  assert.match(described("set_access"), /people you add can also change and delete its shared data\. Tell the user before adding them\./);
+  assert.match(described("export_app"), /Shared data \(what people saved while using the app\) is not in the file\./);
+  assert.match(described("get_app"), /who can change its shared data/);
 });
 
 test("Claude can take an app offline, bring it back and delete it", async () => {

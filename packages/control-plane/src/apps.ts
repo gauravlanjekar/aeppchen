@@ -7,12 +7,16 @@ import { sha256 } from "./tokens.ts";
 
 export type User = { sub: string; email: string; guest: boolean };
 export type Audience = "private" | "people" | "company";
+/** Who may change an app's shared data. "everyone" means everyone who can open the app. */
+export type DataWriters = "owner" | "everyone";
 export type FileInput = { path: string; body: Uint8Array };
 export type FileInfo = { path: string; bytes: number; sha256: string };
 /** `sub` is filled in when an invited person first opens the app. From then on the name alone is not enough. */
 type Person = { email: string; sub?: string; invitedAt?: string };
 export type App = {
   name: string; owner: Omit<User, "guest">; audience: Audience; people: Person[];
+  /** Missing means "owner". Read it with `dataWriters`. */
+  dataWriters?: DataWriters;
   /** Set while nobody may open the app. If an admin did it, the owner cannot undo it. */
   offline?: { by: "owner" | "admin"; at: string };
   /** When the files are erased. Until then the app is only offline and can be brought back. */
@@ -75,6 +79,8 @@ const conflict = "Someone else changed this app at the same time. Look at it aga
 /** An invitation without a date is from before dates were kept, and counts from the last change to the app. */
 export const invitation = (app: App, p: Person): "used" | "waiting" | "expired" =>
   p.sub ? "used" : Date.now() - Date.parse(p.invitedAt ?? app.updatedAt) < INVITATION_DAYS * 24 * 3600_000 ? "waiting" : "expired";
+
+export const dataWriters = (app: App): DataWriters => app.dataWriters ?? "owner";
 
 /** All rules about apps live here, including who may do what. */
 export class Apps {
@@ -356,14 +362,22 @@ export class Apps {
 
   // ---- Access ----
 
+  /**
+   * `confirmedRev` is missing unless the owner confirmed on a page. It must be the state they saw there, also when
+   * nothing gets wider any more: a used or old confirmation never counts again.
+   */
+  #checkClick(app: App, confirmedRev: number | undefined, needed: boolean, otherwise: string) {
+    if (confirmedRev === undefined) {
+      if (needed) throw new ConfirmFirst(otherwise);
+    } else if (confirmedRev !== app.rev) throw new Refused("The app changed in the meantime. Start again.");
+  }
+
   /** `confirmedRev` is the state of the app that the owner saw when confirming, and is needed to open it to the company. */
   async setAccess(user: User, name: string, audience: Audience, emails: string[], confirmedRev?: number): Promise<App> {
     if ((audience === "people") !== emails.length > 0) throw new Refused("List people when audience is people, and only then.");
     const app = await this.#ownedToChange(user, name);
-    if (audience === "company" && app.audience !== "company") {
-      if (confirmedRev === undefined) throw new ConfirmFirst("Only the owner can open an app to the whole company, on a page of Aeppchen.");
-      if (confirmedRev !== app.rev) throw new Refused("The app changed in the meantime. Start again.");
-    }
+    const widens = audience === "company" && app.audience !== "company";
+    this.#checkClick(app, confirmedRev, widens, "Only the owner can open an app to the whole company, on a page of Aeppchen.");
     const known = new Map(app.people.map((p) => [p.email, p]));
     const people = [...new Set(emails.map((e) => e.toLowerCase()))].map((email): Person => {
       const before = known.get(email);
@@ -373,6 +387,19 @@ export class Apps {
     const saved = await this.#saveApp({ ...app, audience, people, epoch: app.epoch + 1 });
     const event = this.#event(user, name, "set_access", { audience, people: people.map((p) => p.email) });
     await this.#finish(saved, event);
+    return saved;
+  }
+
+  /**
+   * Letting everyone change data needs the owner's click, whoever can open the app: hidden instructions could make an
+   * assistant ask for it, and changed records have no undo. No new epoch: the data API reads this on every request.
+   */
+  async setDataAccess(user: User, name: string, writers: DataWriters, confirmedRev?: number): Promise<App> {
+    const app = await this.#ownedToChange(user, name);
+    const widens = writers === "everyone" && dataWriters(app) !== "everyone";
+    this.#checkClick(app, confirmedRev, widens, "Only the owner can let everyone change an app's data, on a page of Aeppchen.");
+    const saved = await this.#saveApp({ ...app, dataWriters: writers });
+    await this.#event(user, name, "set_data_access", { writers });
     return saved;
   }
 
@@ -598,8 +625,10 @@ export class Apps {
     if (!person) throw new Refused(`${email} has not signed in to Aeppchen yet. Ask them to open any app once, then try again.`);
     if (person.guest) throw new Refused(`${email} is a guest, and guests cannot own apps.`);
     if (person.sub === app.owner.sub) throw new Refused(`${email} already owns this app.`);
-    const saved = await this.#saveApp({ ...app, owner: { sub: person.sub, email: person.email }, epoch: app.epoch + 1 });
-    await this.#finish(saved, this.#event(admin, name, "change_owner", { from: app.owner.email, to: person.email }));
+    // The new owner never agreed to let everyone change the data, so that is theirs to decide again.
+    const saved = await this.#saveApp({ ...app, owner: { sub: person.sub, email: person.email }, dataWriters: "owner", epoch: app.epoch + 1 });
+    const reset = dataWriters(app) === "everyone" && { writersReset: true };
+    await this.#finish(saved, this.#event(admin, name, "change_owner", { from: app.owner.email, to: person.email, ...reset }));
     return saved;
   }
 

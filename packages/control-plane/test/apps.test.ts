@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { contentType } from "../src/aws.ts";
 import { after, before, mock, test } from "node:test";
 import { GetCommand } from "@aws-sdk/lib-dynamodb";
-import { fileKey, type FileInput, type User } from "../src/apps.ts";
+import { dataWriters, fileKey, type FileInput, type User } from "../src/apps.ts";
 import { sha256 } from "../src/tokens.ts";
 import { start } from "./setup.ts";
 
@@ -227,6 +227,53 @@ test("guests cannot create or manage apps", async () => {
   await env.apps.deploy(olivia, "was-hers", index());
   await assert.rejects(env.apps.deploy(guest, "guest-app", index()), /Guests/);
   await assert.rejects(env.apps.source(guest, "was-hers"), /Guests/);
+});
+
+const metaOf = async (name: string) => (await env.apps.details(olivia, name)).app;
+
+test("T-004 #1: letting everyone change data needs the click, going back does not, and sessions go on", async () => {
+  await env.apps.deploy(olivia, "writers", index());
+  await assert.rejects(env.apps.setDataAccess(olivia, "writers", "everyone"), /Only the owner can let everyone/);
+  const before = await metaOf("writers");
+  assert.equal(dataWriters(before), "owner");
+
+  await env.apps.setDataAccess(olivia, "writers", "everyone", before.rev);
+  assert.equal(dataWriters(await metaOf("writers")), "everyone");
+  await env.apps.setDataAccess(olivia, "writers", "owner");
+
+  const after = await metaOf("writers");
+  assert.deepEqual([dataWriters(after), after.epoch], ["owner", before.epoch]);
+});
+
+test("T-004 #2: nobody but the owner of an existing app can choose who changes its data", async () => {
+  await env.apps.deploy(olivia, "not-yours", index());
+  await assert.rejects(env.apps.setDataAccess(ben, "not-yours", "owner"), /do not own/);
+  await assert.rejects(env.apps.setDataAccess({ ...olivia, guest: true }, "not-yours", "owner"), /Guests/);
+  await env.apps.delete(olivia, "not-yours");
+  await assert.rejects(env.apps.setDataAccess(olivia, "not-yours", "owner"), /is deleted/);
+  await env.apps.adminDeleteNow(asha, "not-yours", (await metaOf("not-yours")).rev);
+  await assert.rejects(env.apps.setDataAccess(olivia, "not-yours", "owner"), /do not own/);
+});
+
+test("T-004 #3: apps without the setting say owner, and changing who can open them leaves it alone", async () => {
+  await env.apps.deploy(olivia, "unset", index());
+  const stored = await env.db.send(new GetCommand({ TableName: "aeppchen", Key: { pk: "APP#unset", sk: "META" } }));
+  assert.equal(stored.Item!.dataWriters, undefined, "like an app from before the setting existed");
+  assert.equal(dataWriters(await metaOf("unset")), "owner");
+
+  await env.apps.setDataAccess(olivia, "unset", "everyone", (await metaOf("unset")).rev);
+  await env.apps.setAccess(olivia, "unset", "people", ["ben@example.com"]);
+  await env.apps.setAccess(olivia, "unset", "private", []);
+  assert.equal(dataWriters(await metaOf("unset")), "everyone");
+});
+
+test("T-004 #3: a new owner starts with only themselves changing data", async () => {
+  await env.apps.deploy(olivia, "new-hands", index());
+  await env.apps.setDataAccess(olivia, "new-hands", "everyone", (await metaOf("new-hands")).rev);
+  await env.apps.remember(ben);
+  const app = await env.apps.adminChangeOwner(asha, "new-hands", (await metaOf("new-hands")).rev, ben.email);
+  assert.equal(dataWriters(app), "owner");
+  assert.equal(dataWriters((await env.apps.details(ben, "new-hands")).app), "owner");
 });
 
 test("reserved and malformed names are refused", async () => {
